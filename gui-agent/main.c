@@ -5850,7 +5850,19 @@ static void NotifBridgeSupervise(void)
                 // (the task's real one, if this was another) is adopted. Nothing is launched.
                 if (0 == wcscmp(reason, L"agent-gone"))
                 {
-                    // No dom0 notice: the instance that publishes from now on is adopted (E3-F5, at QGANOTIFNOTREADY).
+                    // NO dom0 NOTICE, BECAUSE THIS LIFE'S OWN INSTANCE IS STILL TO COME (second bridge audit, gui-agent-1).
+                    // The bridge that left served ANOTHER agent life. Each of its three agent-gone tests needs its
+                    // agent gone (notifhost.cpp): the --alive mutex released or abandoned, which this main-loop thread
+                    // owns for this life and never releases; the --agent-pid process signalled; or that pid's exit code
+                    // read as not STILL_ACTIVE, a probe that fails open. This code runs on that thread. So it was an
+                    // earlier life's bridge, one this launch's task delete did not end, adopted from a heartbeat
+                    // written after this launch's create. Having published, it held the bridge singleton, which no
+                    // instance releases. This life's own instance, started by its task registration, therefore waits on
+                    // that singleton: neither of its other wakes (this agent leaving, a stop file this agent writes
+                    // only at its exit) can come first, and a failed wait is an end of its own (QGANOTIFNOTREADY,
+                    // below). It takes the singleton as that bridge ends and goes on to publish, and the READY path
+                    // re-armed below adopts it. If the registration failed there is no own instance, and the failed
+                    // launch is the end to report, not this one.
                     LogError("QGANOTIFAGENTGONE the bridge pid %lu left saying its agent was gone, and this agent (pid %lu) "
                         L"is running - not relaunched; an instance that publishes from now on is adopted, guest toasts take "
                         L"the window path until then", g_NotifBridgePid, GetCurrentProcessId());
@@ -5860,7 +5872,10 @@ static void NotifBridgeSupervise(void)
                     g_NotifLastLaunch = now;
                     g_NotifAwaitedSince = now;
                     (void)InterlockedExchange64(&g_NotifCreateFromTick, (LONG64)now);
-                    g_NotifNotReadyLogged = TRUE;   // this end's one ERROR is the line above
+                    // THE 60 s CHECK STAYS ARMED, for that own instance's end: a stand-down excused by its record, a
+                    // crash before its pid reported from its crash filter's, or no pid at all (QGANOTIFNOTREADY). It
+                    // used to be latched here as "this end's one ERROR", and then any of those ends was told nothing.
+                    g_NotifNotReadyLogged = FALSE;
                     return;
                 }
                 if (0 == wcscmp(reason, L"session-changed"))
@@ -5971,7 +5986,14 @@ static void NotifBridgeSupervise(void)
             if (!_ok)
             {
                 g_NotifNotReadyLogged = TRUE;
-                // No dom0 notice: a bridge that publishes after this is adopted (E3-F5, at QGANOTIFNOTREADY below).
+                // NO dom0 NOTICE, AND ONLY ONE OF ITS TWO CAUSES IS UNDONE BY A LATE ADOPTION (second bridge audit,
+                // gui-agent-1). schtasks /create ran and said it failed (QGAHELPERTASK above): the branch above keeps
+                // a bridge of a registration that schtasks called failed, so that instance may still publish, and it
+                // is adopted if it does. It failed before schtasks /create ran - no console session, the session
+                // user's SID unread, no module path (NotifRunInSession), the task XML not built or not written
+                // (HelperTaskRegister): no task exists and no instance of this launch can publish. That end is
+                // definite, and it gets this ERROR only, because no notice row fits it: the bridge-stopped rows name
+                // a lost dom0 connection and a launch refused for missing IPC, and a notice text is the owner's.
                 LogError("QGANOTIFLAUNCHFAIL bridge launch failed, toasts show as guest windows");
             }
         }
