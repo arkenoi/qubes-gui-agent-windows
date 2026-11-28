@@ -193,12 +193,13 @@ static const QerrText QerrTexts[] = {
      * (E3-F5). None fires on a death (QGANOTIFBRIDGEEXIT, the death reporter's) or on a start-time stand-down (the
      * bridge's own row above, which the 60 s check excuses), so neither doubles. The subject is the agent: the
      * technical line carries this process's pid. The header and line 1 are the owner's, accepted as proposed (E2,
-     * 2026-11-28). The PAST-TENSE LINE IS STILL A DRAFT, not the owner's words: it is what a LATER boot's one-shot
-     * sends in place of line 1 when this boot's notice was queued (dom0 unreachable) - as written it would be false
-     * by then. */
+     * 2026-11-28). The PAST-TENSE LINE IS STILL A DRAFT, not the owner's words: notifhost's one-shot sends it in place
+     * of line 1 when the notice is sent in another agent life than the one that reported it - mostly a queued copy sent
+     * by a later life's bridge - when line 1 as written would be false. It states only the past fact and its time
+     * (E3-F3), which stay true however late it is read; nothing about the bridge now, which the sender has not checked. */
 #define QERR_TXT_BRIDGE_STOPPED_HEADER "Notification bridge stopped"
 #define QERR_TXT_BRIDGE_STOPPED_NEXT "Notifications from this qube show as windows. Restart the qube."
-#define QERR_TXT_BRIDGE_STOPPED_PAST "The notification bridge stopped during an earlier boot (%s); this boot forwards normally."
+#define QERR_TXT_BRIDGE_STOPPED_PAST "The notification bridge stopped at %s."
     { "bridge-cannot-forward", "gui-agent", "bridge-stopped", QERR_SEV_ACTION, "gui-agent.exe",
       "the bridge's dom0 connection failed while a toast needed dom0",
       QERR_TXT_BRIDGE_STOPPED_HEADER, QERR_TXT_BRIDGE_STOPPED_NEXT,

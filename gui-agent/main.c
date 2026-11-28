@@ -5264,6 +5264,12 @@ void NotifHoldPublishGoingDown(void)
     if (base)
         TI_STORE32(&((TH_IPC_HEADER*)base)->GoingDown, LifecycleSessionEnding() ? 1 : 0);
 }
+// For the error route's notifhost one-shot (lifecycle.h, E3-F6). Any thread: the name is written before the section's
+// base is published, and neither changes after.
+const WCHAR* NotifHoldSectionName(void)
+{
+    return g_NotifHoldBase ? g_NotifHoldName : NULL;
+}
 static BOOL NotifIpcEnsure(void)
 {
     if (g_NotifAlive && g_NotifReadyEvt) return TRUE;
@@ -5866,8 +5872,8 @@ static void NotifBridgeSupervise(void)
                 // indeed.» Each such end is ONE ERROR here and nothing from the death reporter: a stand-down on an
                 // explicit Deny (the bridge sent that setting's notice itself) or a lost dom0 connection (the row
                 // bridge-cannot-forward, one notice per boot under the id all bridge-stopped rows share; queued, it is
-                // shown as a guest window at once and re-worded when a later boot sends it - notifhost's one-shot). The
-                // hold sees the bridge down: toasts are shown.
+                // shown as a guest window at once and re-worded when a later agent life sends it - notifhost's
+                // one-shot). The hold sees the bridge down: toasts are shown.
                 else if (0 == wcsncmp(reason, L"listener-denied-", 16))
                     LogError("QGANOTIFSTANDDOWN the bridge pid %lu stood down: %s - it cannot forward without notification "
                         L"access, not relaunched, guest toasts take the window path; its own notice names the setting",

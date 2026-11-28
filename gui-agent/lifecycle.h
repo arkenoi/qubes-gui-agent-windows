@@ -50,6 +50,10 @@ BOOL SeamlessGoingDown(void);
 // notification bridge reads it (it cannot open the SYSTEM-only going-down latch). Called by the end-session
 // handler when the end starts and when it is cancelled; a no-op while the section does not exist.
 void NotifHoldPublishGoingDown(void);
+// Defined in main.c too: the toast-hold section's name while the section exists (it lives as long as the agent), else
+// NULL. The error route passes it to its notifhost one-shot (--hold), which reads that going-down copy right before it
+// shows a guest window (E3-F6).
+const WCHAR* NotifHoldSectionName(void);
 
 // THE GOING-DOWN QUESTION, answered once for the whole process. Every emitter that is about to
 // complain that something is absent, lost or could not be recreated asks THIS - never its own flag.

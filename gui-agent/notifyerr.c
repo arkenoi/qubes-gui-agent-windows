@@ -46,7 +46,8 @@
 #include <log.h>
 #include "errbox.h"
 #include "modver.h"
-#include "lifecycle.h"   /* SeamlessGoingDown */
+#include "lifecycle.h"   /* SeamlessGoingDown, NotifHoldSectionName */
+#include <time.h>        /* time: the report's UTC seconds in the notify file's name */
 #else
 #include <sys/stat.h>
 #include <errno.h>
@@ -65,11 +66,16 @@ static char g_QerrStateDir[512] = { 0 };
  * so a report names the image that is running, not whatever file is on disk by then; "" = not readable, and the
  * technical line then says "build unknown". */
 static char g_QerrBuild[32] = { 0 };
+/* THIS AGENT LIFE'S TOKEN (E3-F2), minted at QerrInit and never changed: it rides in every notify file's name, and
+ * notifhost's one-shot compares it with the published one (QERR_LIFE_VALUE) to tell this life's notice from an earlier
+ * life's. 0 only before QerrInit, and notifhost reads a 0 field as no tag at all. */
+static unsigned long long g_QerrLife = 0;
 
 /* --- platform layer ----------------------------------------------------------------------- */
 static void      PlatLog(const char* fmt, ...);
 static void      PlatLogInfo(const char* fmt, ...);
 static long long PlatBootStamp(void);
+static unsigned long long PlatLifeMint(int* published);                   /* never 0; *published = 1 when readable */
 static int       PlatEnsureDir(const char* dir);
 static int       PlatReadSmall(const char* path, char* buf, size_t cap);   /* 1 = read, 0 = absent/failed */
 static int       PlatWriteSmall(const char* path, const char* text);      /* 1 = written */
@@ -102,10 +108,16 @@ void QerrInit(int gateOn, const char* stateDirUtf8)
         PlatDefaultStateDir(g_QerrStateDir, sizeof(g_QerrStateDir));
     }
     PlatBuild(g_QerrBuild, sizeof(g_QerrBuild));
-    /* THE BOOT TOKEN AT START, not at the first report: notifhost runs as the interactive user, which can read the
-     * volatile key but not create it, and its one-shot tells a queued notice's boot from this one by it. */
-    if (!PlatBootStamp())
-        PlatLog("QGANOTIFYERR no per-boot token (HKLM\\%s) at start: a queued notice's boot cannot be told", QERR_BOOT_KEY);
+    /* THIS AGENT LIFE'S TOKEN AT START, published where notifhost - the interactive user, who can read the volatile key
+     * but not write it - reads it. A bridge-stopped notice is true only in the agent life that sent it: the next life
+     * launches a new bridge (E3-F2). The boot token is minted where it always was, at the first report. */
+    {
+        int published = 0;
+        g_QerrLife = PlatLifeMint(&published);
+        if (!published)
+            PlatLog("QGANOTIFYERR no per-life token (HKLM\\%s %s) at start: this agent life's bridge-stopped notice "
+                    "is sent in the past tense and shows no guest window", QERR_BOOT_KEY, QERR_LIFE_VALUE);
+    }
     PlatLogInfo("NOTIFYERR gate: enabled=%d state=%s build=%s (secondary route: dom0 notification via "
             "notifhost/qubes.Notifications; needs qrexec-agent; the log stays primary; when dom0 cannot be "
             "told - transport failed, or gate off - the error is shown as a window on the console session)",
@@ -259,10 +271,12 @@ QerrDecision QerrReport(const char* component, const char* id, int sev, const ch
         return QERR_GATED;
     }
 
-    /* "@<component>.<id>" names the row to notifhost's one-shot, which carries it into a handoff's and a deferral's file
-     * name: a row with a past-tense line is re-worded when a later boot sends its queued copy (QerrTextPastFind). */
-    snprintf(notifyPath, sizeof(notifyPath), "%s/out-%s-%u@%s.%s.txt", g_QerrStateDir,
-             component ? component : "-", ++s_Seq, component ? component : "-", id ? id : "-");
+    /* "@<component>.<id>@<utc>@<life>" names the row to notifhost's one-shot, with the report's wall-clock seconds (UTC,
+     * shown only: the guest clock steps) and this agent life's token. The one-shot carries the tag into a handoff's and a
+     * deferral's file name, and a row with a past-tense line is re-worded when it is sent in another life (E3-F2). */
+    snprintf(notifyPath, sizeof(notifyPath), "%s/out-%s-%u@%s.%s@%llu@%llu.txt", g_QerrStateDir,
+             component ? component : "-", ++s_Seq, component ? component : "-", id ? id : "-",
+             (unsigned long long)time(NULL), g_QerrLife);
     if (!PlatWriteNotifyFile(notifyPath, text)) {
         LogOnce(&s_LoggedStore, "NOTIFYERR cannot write %s - notification not sent", notifyPath);
         ShowWindowFallback(QERR_FAIL_TRANSPORT, component, id, header, text, "the notify file could not be written");
@@ -340,6 +354,18 @@ static void PlatLogInfo(const char* fmt, ...)
     LogInfo("%S", line);
 }
 
+/* A fresh opaque token: the 100 ns system time mixed with the pid, never 0 (the "no token" sentinel). The boot token
+ * and the life token are minted by it; each needs only to differ from the one before it. */
+static unsigned long long PlatTokenMint(void)
+{
+    FILETIME ft; ULARGE_INTEGER u;
+    unsigned long long token;
+    GetSystemTimeAsFileTime(&ft);
+    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+    token = (unsigned long long)(u.QuadPart ^ ((ULONGLONG)GetCurrentProcessId() << 48));
+    return token ? token : 1;
+}
+
 /* An opaque token minted once per boot and identical for every process in that boot.
  *
  * A VOLATILE registry key is the OS's own per-boot object: the kernel discards it at shutdown, so
@@ -382,21 +408,32 @@ static long long PlatBootStamp(void)
         return (long long)s_cached;
     }
 
-    /* Mint. The token only ever needs to differ from the PREVIOUS boot's, so the 100 ns system
-     * time mixed with the pid is ample; 0 is reserved as the "no token" sentinel. */
-    {
-        FILETIME ft; ULARGE_INTEGER u;
-        GetSystemTimeAsFileTime(&ft);
-        u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
-        token = (LONG64)(u.QuadPart ^ ((ULONGLONG)GetCurrentProcessId() << 48));
-        if (!token) token = 1;
-    }
+    /* Mint. The token only ever needs to differ from the PREVIOUS boot's (PlatTokenMint). */
+    token = (LONG64)PlatTokenMint();
     if (RegSetValueExA(key, "Token", 0, REG_QWORD, (const BYTE*)&token, sizeof(token)) != ERROR_SUCCESS)
         token = 0;
     RegCloseKey(key);
     if (!token) return 0;
     InterlockedCompareExchange64(&s_cached, token, 0);
     return (long long)s_cached;
+}
+
+/* This agent life's token: minted as the boot token is (PlatTokenMint), but at EVERY start and always overwritten,
+ * in the same volatile key so the kernel drops it with the boot. A value that cannot be written is deleted if it can
+ * be: left there, an earlier life's value would make that life's queued notice pass for the running life's. */
+static unsigned long long PlatLifeMint(int* published)
+{
+    HKEY key = NULL;
+    unsigned long long life = PlatTokenMint();
+    *published = 0;
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, QERR_BOOT_KEY, 0, NULL, REG_OPTION_VOLATILE,
+                        KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key, NULL) == ERROR_SUCCESS)
+    {
+        *published = RegSetValueExA(key, QERR_LIFE_VALUE, 0, REG_QWORD, (const BYTE*)&life, sizeof(life)) == ERROR_SUCCESS;
+        if (!*published) RegDeleteValueA(key, QERR_LIFE_VALUE);
+        RegCloseKey(key);
+    }
+    return life;
 }
 
 static void PlatDefaultStateDir(char* out, size_t cap)
@@ -471,8 +508,9 @@ static int PlatWriteNotifyFile(const char* path, const char* utf8)
 
 static int PlatSpawnNotify(const char* notifyPath, int* exeMissing)
 {
-    WCHAR exe[MAX_PATH] = { 0 }, cmd[MAX_PATH * 2], wpath[640];
+    WCHAR exe[MAX_PATH] = { 0 }, cmd[MAX_PATH * 3], wpath[640];
     WCHAR* sl;
+    const WCHAR* hold = NotifHoldSectionName();
     STARTUPINFOW si; PROCESS_INFORMATION pi;
     *exeMissing = 0;
     if (!GetModuleFileNameW(NULL, exe, RTL_NUMBER_OF(exe))) return 0;
@@ -480,7 +518,12 @@ static int PlatSpawnNotify(const char* notifyPath, int* exeMissing)
     StringCchCatW(exe, RTL_NUMBER_OF(exe), L"notifhost.exe");
     if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) { *exeMissing = 1; return 0; }
     if (!MultiByteToWideChar(CP_UTF8, 0, notifyPath, -1, wpath, (int)RTL_NUMBER_OF(wpath))) return 0;
-    StringCchPrintfW(cmd, RTL_NUMBER_OF(cmd), L"\"%s\" --notify-file \"%s\"", exe, wpath);
+    /* THE HOLD SECTION GOES WITH IT (E3-F6): its header carries the going-down fact the one-shot reads right before it
+     * shows a guest window - it runs as the user and cannot open the SYSTEM-only latch. No section, no argument. */
+    if (hold)
+        StringCchPrintfW(cmd, RTL_NUMBER_OF(cmd), L"\"%s\" --notify-file \"%s\" --hold %s", exe, wpath, hold);
+    else
+        StringCchPrintfW(cmd, RTL_NUMBER_OF(cmd), L"\"%s\" --notify-file \"%s\"", exe, wpath);
     ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
     ZeroMemory(&pi, sizeof(pi));
     if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
@@ -541,6 +584,13 @@ static long long PlatBootStamp(void)
     if (QerrTestBootStamp) return QerrTestBootStamp;
     if (!s_token) s_token = (long long)time(NULL);
     return s_token;
+}
+
+/* No registry in plain C: one fixed life, "published". The suite reads notify files' text, never their names. */
+static unsigned long long PlatLifeMint(int* published)
+{
+    *published = 1;
+    return 1;
 }
 
 static void PlatDefaultStateDir(char* out, size_t cap)
