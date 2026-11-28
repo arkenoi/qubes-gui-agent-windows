@@ -5695,6 +5695,12 @@ static BOOL NotifReadExitReason(OUT WCHAR* path, OUT WCHAR* reason, IN size_t re
     CloseHandle(rf);
     return reason[0] != 0;
 }
+// The death record's detail for a bridge that exited: a watched pid's exit, or a crash before it published one.
+#define NOTIF_BRIDGE_DEATH_DETAIL \
+    L"Nothing relaunches it before the next GUI agent start: Task Scheduler restarts its task only when the " \
+    L"task cannot be launched, and the GUI agent relaunches nothing. bridge.log in Qubes Logs " \
+    L"names the reason; gui-agent log line QGANOTIFBRIDGEEXIT; a crash also leaves a Windows Error " \
+    L"Reporting record (AppCrash_notifhost.exe_*)."
 static void NotifBridgeSupervise(void)
 {
     if (!g_NotifBridge) { NotifBridgeRestoreSweep(); return; }
@@ -5916,10 +5922,7 @@ static void NotifBridgeSupervise(void)
         DeathEventReport(DEATHEVENT_ID_NOTIFBRIDGE, L"notifhost.exe", g_NotifBridgePid,
             exitKnown ? (ULONGLONG)exitCode : DEATHEVENT_EXIT_UNKNOWN,
             g_NotifLastLaunch != 0 ? now - g_NotifLastLaunch : DEATHEVENT_RAN_UNKNOWN,
-            L"Nothing relaunches it before the next GUI agent start: Task Scheduler restarts its task only when the "
-            L"task cannot be launched, and the GUI agent relaunches nothing. bridge.log in Qubes Logs "
-            L"names the reason; gui-agent log line QGANOTIFBRIDGEEXIT; a crash also leaves a Windows Error "
-            L"Reporting record (AppCrash_notifhost.exe_*).");
+            NOTIF_BRIDGE_DEATH_DETAIL);
         g_NotifBridgePid = 0;
         // ADOPT ANYTHING THAT COMES BACK: Task Scheduler restarts nothing that ran (measured 2026-11-13), but an
         // instance started some other way publishes a heartbeat written AFTER this exit, so the READY path below
@@ -6107,8 +6110,8 @@ static void NotifBridgeSupervise(void)
         {
             g_NotifNotReadyLogged = TRUE;
             // A BRIDGE THAT STOOD DOWN BEFORE IT HAD A PID TO PUBLISH (docs/ADR-toasts.md 12): at each of its start-time
-            // exits - an explicit Deny of notification access, a refused access request, a listener that threw - it
-            // sends its own notice, one of ITS rows in notifytexts.h (component notifhost), records that row's key with
+            // exits - an explicit Deny of notification access, a refused access request, a listener that threw, any other
+            // throw before the pid (wmain's guard, which sends the listener's row) - it sends its own notice, one of ITS rows in notifytexts.h (component notifhost), records that row's key with
             // the tick it wrote it at, and leaves. A record written since this wait began (g_NotifAwaitedSince) whose
             // key is such a row is its word, and it excuses THIS report only - a death needs the pid (the exit grading
             // above). Any of its rows, not one family (E3-F1): an excuse narrower than the rows it sends put this ERROR
@@ -6120,9 +6123,9 @@ static void NotifBridgeSupervise(void)
                 DWORD sdPid = 0;
                 ULONGLONG sdTick = 0;
                 const QerrText* sdRow = NULL;
-                if (NotifReadExitReason(sdPath, sdReason, RTL_NUMBER_OF(sdReason), &sdPid, &sdTick) &&
-                    sdTick >= g_NotifAwaitedSince && sdTick <= now &&
-                    WideCharToMultiByte(CP_UTF8, 0, sdReason, -1, sdKey, (int)sizeof(sdKey), NULL, NULL) > 0)
+                const BOOL sdInWait = NotifReadExitReason(sdPath, sdReason, RTL_NUMBER_OF(sdReason), &sdPid, &sdTick) &&
+                    sdTick >= g_NotifAwaitedSince && sdTick <= now;
+                if (sdInWait && WideCharToMultiByte(CP_UTF8, 0, sdReason, -1, sdKey, (int)sizeof(sdKey), NULL, NULL) > 0)
                     sdRow = QerrTextFind(sdKey);
                 if (sdRow && 0 == strcmp(sdRow->component, "notifhost"))
                 {
@@ -6134,13 +6137,31 @@ static void NotifBridgeSupervise(void)
                     DeleteFile(sdPath);   // consumed: it may not excuse a later launch
                     return;
                 }
+                // A BRIDGE THAT CRASHED BEFORE IT HAD A PID TO PUBLISH (second bridge audit, notifhost-1): there was no
+                // process here to see exit, so its crash filter recorded crash-<code> (tools/notifhost/qtb_shared.h).
+                // That is a death, and it is reported as one: the exit's own line and its one Event Log record, as for
+                // a watched pid, with the code the filter read. The dom0 notice is the death reporter's.
+                if (sdInWait && 0 == wcsncmp(sdReason, L"crash-", 6))
+                {
+                    const DWORD sdCode = (DWORD)wcstoul(sdReason + 6, NULL, 16);
+                    LogError("QGANOTIFBRIDGEEXIT notification bridge CRASHED before it published its pid (pid %lu, "
+                        L"exception 0x%08lX, its crash filter's record): guest toasts take the window path until the "
+                        L"next agent start (nothing relaunches it)", sdPid, sdCode);
+                    DeathEventReport(DEATHEVENT_ID_NOTIFBRIDGE, L"notifhost.exe", sdPid, (ULONGLONG)sdCode,
+                        sdTick - g_NotifAwaitedSince, NOTIF_BRIDGE_DEATH_DETAIL);
+                    DeleteFile(sdPath);   // consumed, as a stand-down's is
+                    return;
+                }
             }
             // No relaunch loop (owner 2026-10-07). bridge.log says whether it started; Task Scheduler's history for
             // the task says whether it was restarted.
             // NO dom0 NOTICE (E3-F5): this is a deadline, not an end. An instance that publishes after it is adopted and
             // forwards ("adopted after all", above), so a notice sent here could be false by the time it is read. dom0
-            // hears only of a definite end (QGANOTIFCANNOTFORWARD, QGANOTIFNOTLAUNCHED). A bridge that never publishes
-            // and never exits is reported by this ERROR alone, and its toasts take the window path meanwhile.
+            // hears only of a definite end: QGANOTIFCANNOTFORWARD, QGANOTIFNOTLAUNCHED, and the two above - a start-time
+            // stand-down, which sends its own notice, and a crash before the pid. A bridge that never publishes and never
+            // exits is reported by this ERROR alone, and its toasts take the window path meanwhile. This ERROR is also all
+            // that three start-time ends of notifhost.cpp get, because none has a row of its own: the no-hold exit, the
+            // heartbeat not written, and a failed singleton wait. So does a fail-fast, which no filter sees.
             LogError("QGANOTIFNOTREADY no notification bridge instance published its pid within %I64u ms of the %s: "
                 L"not relaunched, guest toasts take the window path (task " NOTIF_TASK_NAME L")",
                 now - g_NotifLastLaunch, g_NotifBridgeExitedAt != 0 ? L"exit it should have replaced" : L"launch");
