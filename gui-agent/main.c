@@ -5838,10 +5838,10 @@ static void NotifBridgeSupervise(void)
                 // (the task's real one, if this was another) is adopted. Nothing is launched.
                 if (0 == wcscmp(reason, L"agent-gone"))
                 {
+                    // No dom0 notice: the instance that publishes from now on is adopted (E3-F5, at QGANOTIFNOTREADY).
                     LogError("QGANOTIFAGENTGONE the bridge pid %lu left saying its agent was gone, and this agent (pid %lu) "
                         L"is running - not relaunched; an instance that publishes from now on is adopted, guest toasts take "
                         L"the window path until then", g_NotifBridgePid, GetCurrentProcessId());
-                    QerrReportText(QerrTextFind("bridge-agent-gone"), NULL, NULL);   // dom0's one notice of this end
                     DeleteFile(reasonPath);
                     g_NotifBridgePid = 0;
                     g_NotifLaunchPending = TRUE;
@@ -5962,8 +5962,8 @@ static void NotifBridgeSupervise(void)
             if (!_ok)
             {
                 g_NotifNotReadyLogged = TRUE;
+                // No dom0 notice: a bridge that publishes after this is adopted (E3-F5, at QGANOTIFNOTREADY below).
                 LogError("QGANOTIFLAUNCHFAIL bridge launch failed, toasts show as guest windows");
-                QerrReportText(QerrTextFind("bridge-launch-failed"), NULL, NULL);   // dom0's one notice of this end
             }
         }
         // else: an instance of this launch was adopted and has exited already; the wait its exit re-armed stands.
@@ -6131,10 +6131,13 @@ static void NotifBridgeSupervise(void)
             }
             // No relaunch loop (owner 2026-10-07). bridge.log says whether it started; Task Scheduler's history for
             // the task says whether it was restarted.
+            // NO dom0 NOTICE (E3-F5): this is a deadline, not an end. An instance that publishes after it is adopted and
+            // forwards ("adopted after all", above), so a notice sent here could be false by the time it is read. dom0
+            // hears only of a definite end (QGANOTIFCANNOTFORWARD, QGANOTIFNOTLAUNCHED). A bridge that never publishes
+            // and never exits is reported by this ERROR alone, and its toasts take the window path meanwhile.
             LogError("QGANOTIFNOTREADY no notification bridge instance published its pid within %I64u ms of the %s: "
                 L"not relaunched, guest toasts take the window path (task " NOTIF_TASK_NAME L")",
                 now - g_NotifLastLaunch, g_NotifBridgeExitedAt != 0 ? L"exit it should have replaced" : L"launch");
-            QerrReportText(QerrTextFind("bridge-not-ready"), NULL, NULL);   // dom0's one notice of this end
         }
         return;
     }

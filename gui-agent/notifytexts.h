@@ -185,40 +185,29 @@ static const QerrText QerrTexts[] = {
       "Notifications show as plain windows. Restart the qube.",
       QERR_BRIDGE_LOG, NULL, NULL },
 
-    /* --- the notification bridge stopped, said by the agent (main.c, its five ERRORs of that end) ---------------- */
-    /* One id for all five, so one marker per boot: a bridge ends once per agent life and is not relaunched. None
-     * fires on a death (QGANOTIFBRIDGEEXIT, the death reporter's) or on a listener-denied stand-down (the bridge's
-     * own row above), so neither doubles. The header and line 1 are the owner's, accepted as proposed (E2,
+    /* --- the notification bridge stopped, said by the agent (main.c, at its two DEFINITE ends) -------------------- */
+    /* One id for both, so one marker per boot: a bridge ends once per agent life and is not relaunched. Only an end
+     * nothing later in this agent life can undo is notified: QGANOTIFCANNOTFORWARD and QGANOTIFNOTLAUNCHED. The three
+     * ends a bridge that publishes later is still adopted after - QGANOTIFNOTREADY, QGANOTIFLAUNCHFAIL,
+     * QGANOTIFAGENTGONE - are ERROR lines only, because a notice for them could be false by the time it is read
+     * (E3-F5). None fires on a death (QGANOTIFBRIDGEEXIT, the death reporter's) or on a start-time stand-down (the
+     * bridge's own row above, which the 60 s check excuses), so neither doubles. The subject is the agent: the
+     * technical line carries this process's pid. The header and line 1 are the owner's, accepted as proposed (E2,
      * 2026-11-28). The PAST-TENSE LINE IS STILL A DRAFT, not the owner's words: it is what a LATER boot's one-shot
      * sends in place of line 1 when this boot's notice was queued (dom0 unreachable) - as written it would be false
      * by then. */
 #define QERR_TXT_BRIDGE_STOPPED_HEADER "Notification bridge stopped"
 #define QERR_TXT_BRIDGE_STOPPED_NEXT "Notifications from this qube show as windows. Restart the qube."
 #define QERR_TXT_BRIDGE_STOPPED_PAST "The notification bridge stopped during an earlier boot (%s); this boot forwards normally."
-    { "bridge-cannot-forward", "gui-agent", "bridge-stopped", QERR_SEV_ACTION, "notifhost.exe",
-      "dom0 connection failed while a toast needed dom0",
+    { "bridge-cannot-forward", "gui-agent", "bridge-stopped", QERR_SEV_ACTION, "gui-agent.exe",
+      "the bridge's dom0 connection failed while a toast needed dom0",
       QERR_TXT_BRIDGE_STOPPED_HEADER, QERR_TXT_BRIDGE_STOPPED_NEXT,
       QERR_GUI_AGENT_LOG ", line QGANOTIFCANNOTFORWARD", NULL, QERR_TXT_BRIDGE_STOPPED_PAST },
 
-    { "bridge-agent-gone", "gui-agent", "bridge-stopped", QERR_SEV_ACTION, "notifhost.exe",
-      "it left saying its agent was gone while the agent runs",
-      QERR_TXT_BRIDGE_STOPPED_HEADER, QERR_TXT_BRIDGE_STOPPED_NEXT,
-      QERR_GUI_AGENT_LOG ", line QGANOTIFAGENTGONE", NULL, QERR_TXT_BRIDGE_STOPPED_PAST },
-
-    { "bridge-not-launched", "gui-agent", "bridge-stopped", QERR_SEV_ACTION, "notifhost.exe",
-      "not launched: its liveness mutex or toast-hold section was not created",
+    { "bridge-not-launched", "gui-agent", "bridge-stopped", QERR_SEV_ACTION, "gui-agent.exe",
+      "the bridge was not launched: its liveness mutex or toast-hold section was not created",
       QERR_TXT_BRIDGE_STOPPED_HEADER, QERR_TXT_BRIDGE_STOPPED_NEXT,
       QERR_GUI_AGENT_LOG ", line QGANOTIFNOTLAUNCHED", NULL, QERR_TXT_BRIDGE_STOPPED_PAST },
-
-    { "bridge-launch-failed", "gui-agent", "bridge-stopped", QERR_SEV_ACTION, "notifhost.exe",
-      "launch failed",
-      QERR_TXT_BRIDGE_STOPPED_HEADER, QERR_TXT_BRIDGE_STOPPED_NEXT,
-      QERR_GUI_AGENT_LOG ", line QGANOTIFLAUNCHFAIL", NULL, QERR_TXT_BRIDGE_STOPPED_PAST },
-
-    { "bridge-not-ready", "gui-agent", "bridge-stopped", QERR_SEV_ACTION, "notifhost.exe",
-      "no instance published its pid within 60 s",
-      QERR_TXT_BRIDGE_STOPPED_HEADER, QERR_TXT_BRIDGE_STOPPED_NEXT,
-      QERR_GUI_AGENT_LOG ", line QGANOTIFNOTREADY", NULL, QERR_TXT_BRIDGE_STOPPED_PAST },
 };
 #define QERR_TEXT_COUNT (sizeof(QerrTexts) / sizeof(QerrTexts[0]))
 
