@@ -6100,22 +6100,30 @@ static void NotifBridgeSupervise(void)
         if (g_NotifLastLaunch != 0 && now - g_NotifLastLaunch >= 60000 && !g_NotifNotReadyLogged)
         {
             g_NotifNotReadyLogged = TRUE;
-            // A BRIDGE THAT STOOD DOWN BEFORE IT HAD A PID TO PUBLISH (docs/ADR-toasts.md 12): on an explicit Deny of
-            // notification access it sends its own notice, records the stand-down with the tick it wrote it at, and
-            // leaves. A record written since this wait began (g_NotifAwaitedSince) is its word, and it excuses THIS
-            // report only - a death needs the pid (the exit grading above). Nothing is waited for: no clock, no
-            // deadline, no report (docs/ADR-supervision.md 7).
+            // A BRIDGE THAT STOOD DOWN BEFORE IT HAD A PID TO PUBLISH (docs/ADR-toasts.md 12): at each of its start-time
+            // exits - an explicit Deny of notification access, a refused access request, a listener that threw - it
+            // sends its own notice, one of ITS rows in notifytexts.h (component notifhost), records that row's key with
+            // the tick it wrote it at, and leaves. A record written since this wait began (g_NotifAwaitedSince) whose
+            // key is such a row is its word, and it excuses THIS report only - a death needs the pid (the exit grading
+            // above). Any of its rows, not one family (E3-F1): an excuse narrower than the rows it sends put this ERROR
+            // beside the bridge's own at every boot of a guest whose listener throws. Nothing is waited for: no clock,
+            // no deadline, no report (docs/ADR-supervision.md 7).
             {
                 WCHAR sdPath[MAX_PATH], sdReason[64];
+                char sdKey[64] = { 0 };
                 DWORD sdPid = 0;
                 ULONGLONG sdTick = 0;
+                const QerrText* sdRow = NULL;
                 if (NotifReadExitReason(sdPath, sdReason, RTL_NUMBER_OF(sdReason), &sdPid, &sdTick) &&
-                    sdTick >= g_NotifAwaitedSince && sdTick <= now && 0 == wcsncmp(sdReason, L"listener-denied-", 16))
+                    sdTick >= g_NotifAwaitedSince && sdTick <= now &&
+                    WideCharToMultiByte(CP_UTF8, 0, sdReason, -1, sdKey, (int)sizeof(sdKey), NULL, NULL) > 0)
+                    sdRow = QerrTextFind(sdKey);
+                if (sdRow && 0 == strcmp(sdRow->component, "notifhost"))
                 {
                     // An ERROR, once, in place of QGANOTIFNOTREADY: it cannot forward (owner 2026-11-28, quoted at the
                     // exit path). Its own notice is the one dom0 shows.
                     LogError("QGANOTIFSTANDDOWN the bridge (pid %lu) stood down at its start: %s - not armed and not "
-                        L"relaunched, guest toasts take the window path; its own notice names the setting",
+                        L"relaunched, guest toasts take the window path; its own notice says why",
                         sdPid, sdReason);
                     DeleteFile(sdPath);   // consumed: it may not excuse a later launch
                     return;
