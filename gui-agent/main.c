@@ -5499,8 +5499,10 @@ static BOOL NotifBridgeLaunch(DWORD sid)
     // --alive / --ready: the liveness mutex it waits on and the event it sets once its pid is published (S4c).
     // --hold: the toast-hold records section it writes and the event it signals after each write (toastident.h), both
     // named from the --alive prefix; absent when the section could not be created - the bridge then publishes nothing.
-    StringCchPrintf(args, RTL_NUMBER_OF(args), L"--bridge --agent-pid %lu --notify-errors %d --alive %s --ready %s",
-                    GetCurrentProcessId(), g_NotifyErrors ? 1 : 0, g_NotifAliveName, g_NotifReadyName);
+    // --life: this agent life's token (QerrLifeToken), which the bridge writes into every exit-reason record, so the
+    // 60 s check takes a record only from a bridge this life launched (second bridge audit, notifhost-8).
+    StringCchPrintf(args, RTL_NUMBER_OF(args), L"--bridge --agent-pid %lu --notify-errors %d --alive %s --ready %s --life %llx",
+                    GetCurrentProcessId(), g_NotifyErrors ? 1 : 0, g_NotifAliveName, g_NotifReadyName, QerrLifeToken());
     // A BARE --hold: the bridge derives the section and the event from the --alive name (all four share the nonce'd
     // prefix). Passing the two names made the task's /tr up to 303 characters, over Task Scheduler's 261, and the bridge
     // never started (2026-10-06, toast-hold candidate: "NOTIFBRIDGE schtasks /create failed" every minute; on the guest
@@ -5665,14 +5667,15 @@ static BOOL g_NotifNotReadyLogged = FALSE;     // "no instance published its pid
 // exit's when one re-arms the wait. A stand-down record must not predate it. g_NotifLastLaunch cannot serve: it is
 // the reap's DONE tick, and a bridge started by the task's registration can stand down before schtasks returns.
 static ULONGLONG g_NotifAwaitedSince = 0;
-// THE BRIDGE'S EXIT-REASON FILE (tools/notifhost/qtb_shared.h): "<pid> <reason> <tick>", written at a deliberate
-// departure; <tick> is the bridge's GetTickCount64 at the write and is absent from older bridges (*tick = 0).
+// THE BRIDGE'S EXIT-REASON FILE (tools/notifhost/qtb_shared.h): "<pid> <reason> <tick> <life>", written at a deliberate
+// departure; <tick> is the bridge's GetTickCount64 at the write and is absent from older bridges (*tick = 0); <life> is
+// the --life token this agent launched it with, in hex, and is absent from older bridges (*life = 0).
 // path gets the file's path (MAX_PATH) whether or not it reads, so a caller can consume it. TRUE when a pid and a
 // reason word were read.
 static BOOL NotifReadExitReason(OUT WCHAR* path, OUT WCHAR* reason, IN size_t reasonCch, OUT DWORD* pid,
-                                OUT ULONGLONG* tick)
+                                OUT ULONGLONG* tick, OUT ULONGLONG* life)
 {
-    path[0] = 0; reason[0] = 0; *pid = 0; *tick = 0;
+    path[0] = 0; reason[0] = 0; *pid = 0; *tick = 0; *life = 0;
     if (!ExpandEnvironmentStrings(L"%ProgramData%\\qubes-toast-bridge\\exit-reason", path, MAX_PATH))
         return FALSE;
     HANDLE rf = CreateFile(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
@@ -5684,12 +5687,13 @@ static BOOL NotifReadExitReason(OUT WCHAR* path, OUT WCHAR* reason, IN size_t re
     if (ReadFile(rf, buf, sizeof(buf) - 1, &rd, NULL) && rd > 0)
     {
         char word[64] = { 0 };
-        unsigned long long t = 0;
-        const int n = sscanf_s(buf, "%lu %63s %llu", pid, word, (unsigned)sizeof(word), &t);
+        unsigned long long t = 0, l = 0;
+        const int n = sscanf_s(buf, "%lu %63s %llu %llx", pid, word, (unsigned)sizeof(word), &t, &l);
         if (n >= 2)
         {
             MultiByteToWideChar(CP_ACP, 0, word, -1, reason, (int)reasonCch);
-            if (n == 3) *tick = (ULONGLONG)t;
+            if (n >= 3) *tick = (ULONGLONG)t;
+            if (n == 4) *life = (ULONGLONG)l;
         }
     }
     CloseHandle(rf);
@@ -5819,8 +5823,10 @@ static void NotifBridgeSupervise(void)
         {
             WCHAR reasonPath[MAX_PATH] = { 0 }, reason[64] = { 0 };
             DWORD reasonPid = 0;
-            ULONGLONG reasonTick = 0;
-            (void)NotifReadExitReason(reasonPath, reason, RTL_NUMBER_OF(reason), &reasonPid, &reasonTick);
+            ULONGLONG reasonTick = 0, reasonLife = 0;
+            // THE PID IS THIS RECORD'S SCOPE, NOT THE LIFE: it is the exited instance's own. An agent-gone record is an
+            // earlier life's bridge's by construction (QGANOTIFAGENTGONE below), so the life must not be required here.
+            (void)NotifReadExitReason(reasonPath, reason, RTL_NUMBER_OF(reason), &reasonPid, &reasonTick, &reasonLife);
             if (reason[0] && reasonPid == g_NotifBridgePid && (exitCode == 0 || 0 == wcsncmp(reason, L"listener-denied-", 16)))
             {
                 // A SESSION CHANGE IS NOT ACCOMMODATED - IT IS REPORTED. Owner, 2026-10-08:
@@ -6143,10 +6149,15 @@ static void NotifBridgeSupervise(void)
                 WCHAR sdPath[MAX_PATH], sdReason[64];
                 char sdKey[64] = { 0 };
                 DWORD sdPid = 0;
-                ULONGLONG sdTick = 0;
+                ULONGLONG sdTick = 0, sdLife = 0;
                 const QerrText* sdRow = NULL;
-                const BOOL sdInWait = NotifReadExitReason(sdPath, sdReason, RTL_NUMBER_OF(sdReason), &sdPid, &sdTick) &&
-                    sdTick >= g_NotifAwaitedSince && sdTick <= now;
+                // NO EXCUSE OUTLIVES THE LIFE THAT WROTE IT (second bridge audit, notifhost-8): with no pid to match, a
+                // record counts only when its life is this agent's, the --life this life launched its bridge with. A
+                // bridge of an earlier life that is still running writes that life's token, so its stand-down or crash
+                // no longer excuses or reports this life's wait. An earlier boot's record is gone already: this agent
+                // deletes the file at its Init (NotifBridgeRetireLeftovers).
+                const BOOL sdInWait = NotifReadExitReason(sdPath, sdReason, RTL_NUMBER_OF(sdReason), &sdPid, &sdTick,
+                    &sdLife) && sdTick >= g_NotifAwaitedSince && sdTick <= now && sdLife == QerrLifeToken();
                 if (sdInWait && WideCharToMultiByte(CP_UTF8, 0, sdReason, -1, sdKey, (int)sizeof(sdKey), NULL, NULL) > 0)
                     sdRow = QerrTextFind(sdKey);
                 if (sdRow && 0 == strcmp(sdRow->component, "notifhost"))

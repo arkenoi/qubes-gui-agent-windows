@@ -124,6 +124,11 @@ void QerrInit(int gateOn, const char* stateDirUtf8)
             g_QerrGate, g_QerrStateDir, g_QerrBuild[0] ? g_QerrBuild : "unknown");
 }
 
+unsigned long long QerrLifeToken(void)
+{
+    return g_QerrLife;
+}
+
 /* Once-per-process failure logging. Under NOTIFYERR_DEFECT_FAILOPEN every call logs, which is
  * the storm the guard exists to prevent and what the offline test must catch. */
 static void LogOnce(int* flag, const char* fmt, ...)

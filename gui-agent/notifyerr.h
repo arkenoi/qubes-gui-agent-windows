@@ -501,6 +501,10 @@ extern "C" {
  * /qubes-service/notify-errors - dom0 wins - exactly like the NotifyBridge gate; read by the
  * caller, passed in). stateDir NULL = %ProgramData%\Qubes\notify-errors. */
 void QerrInit(int gateOn, const char* stateDirUtf8);
+/* This agent life's token, minted at QerrInit (0 before it). The agent passes it to the notification bridge it
+ * launches (--life), and the bridge writes it into every exit-reason record, so a record read at the agent's 60 s
+ * check counts only in the life whose bridge wrote it (second bridge audit, notifhost-8). */
+unsigned long long QerrLifeToken(void);
 /* Report one error. component/id: [a-z0-9-]. header/next/cause/tech: the four parts described at
  * QerrComposeNotifyText - templated ASCII/UTF-8, no secrets, no file contents; cause may be NULL.
  * Returns the decision for logging/testing; the caller ignores it - nothing here can fail the
