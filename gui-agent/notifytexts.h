@@ -194,7 +194,7 @@ static const QerrText QerrTexts[] = {
      * by then. */
 #define QERR_TXT_BRIDGE_STOPPED_HEADER "Notification bridge stopped"
 #define QERR_TXT_BRIDGE_STOPPED_NEXT "Notifications from this qube show as windows. Restart the qube."
-#define QERR_TXT_BRIDGE_STOPPED_PAST "The notification bridge stopped during the previous boot (%s); this boot forwards normally."
+#define QERR_TXT_BRIDGE_STOPPED_PAST "The notification bridge stopped during an earlier boot (%s); this boot forwards normally."
     { "bridge-cannot-forward", "gui-agent", "bridge-stopped", QERR_SEV_ACTION, "notifhost.exe",
       "dom0 connection failed while a toast needed dom0",
       QERR_TXT_BRIDGE_STOPPED_HEADER, QERR_TXT_BRIDGE_STOPPED_NEXT,
