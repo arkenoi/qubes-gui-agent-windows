@@ -102,6 +102,10 @@ void QerrInit(int gateOn, const char* stateDirUtf8)
         PlatDefaultStateDir(g_QerrStateDir, sizeof(g_QerrStateDir));
     }
     PlatBuild(g_QerrBuild, sizeof(g_QerrBuild));
+    /* THE BOOT TOKEN AT START, not at the first report: notifhost runs as the interactive user, which can read the
+     * volatile key but not create it, and its one-shot tells a queued notice's boot from this one by it. */
+    if (!PlatBootStamp())
+        PlatLog("QGANOTIFYERR no per-boot token (HKLM\\%s) at start: a queued notice's boot cannot be told", QERR_BOOT_KEY);
     PlatLogInfo("NOTIFYERR gate: enabled=%d state=%s build=%s (secondary route: dom0 notification via "
             "notifhost/qubes.Notifications; needs qrexec-agent; the log stays primary; when dom0 cannot be "
             "told - transport failed, or gate off - the error is shown as a window on the console session)",
@@ -255,8 +259,10 @@ QerrDecision QerrReport(const char* component, const char* id, int sev, const ch
         return QERR_GATED;
     }
 
-    snprintf(notifyPath, sizeof(notifyPath), "%s/out-%s-%u.txt", g_QerrStateDir,
-             component ? component : "-", ++s_Seq);
+    /* "@<component>.<id>" names the row to notifhost's one-shot, which carries it into a handoff's and a deferral's file
+     * name: a row with a past-tense line is re-worded when a later boot sends its queued copy (QerrTextPastFind). */
+    snprintf(notifyPath, sizeof(notifyPath), "%s/out-%s-%u@%s.%s.txt", g_QerrStateDir,
+             component ? component : "-", ++s_Seq, component ? component : "-", id ? id : "-");
     if (!PlatWriteNotifyFile(notifyPath, text)) {
         LogOnce(&s_LoggedStore, "NOTIFYERR cannot write %s - notification not sent", notifyPath);
         ShowWindowFallback(QERR_FAIL_TRANSPORT, component, id, header, text, "the notify file could not be written");

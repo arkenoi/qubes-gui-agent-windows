@@ -439,6 +439,10 @@ typedef struct QerrText {
     const char* next;        /* line 1: the effect and the action */
     const char* evidence;    /* the log that has the detail */
     const char* count;       /* NULL = none (only a death counts) */
+    /* NULL for every row but the few whose notice is FALSE once a later boot delivers its queued copy (the bridge
+     * stopped; a later boot's bridge is up). For those, notifhost's one-shot sends this line in place of line 1 when the
+     * copy is from an earlier boot (the QERR_BOOT_KEY token differs), its one "%s" filled with the failure's UTC time. */
+    const char* past;
 } QerrText;
 
 /* Substitutes the header's one "%s" (if any) with arg; plain copy otherwise. */

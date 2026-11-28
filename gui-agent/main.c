@@ -5841,6 +5841,7 @@ static void NotifBridgeSupervise(void)
                     LogError("QGANOTIFAGENTGONE the bridge pid %lu left saying its agent was gone, and this agent (pid %lu) "
                         L"is running - not relaunched; an instance that publishes from now on is adopted, guest toasts take "
                         L"the window path until then", g_NotifBridgePid, GetCurrentProcessId());
+                    QerrReportText(QerrTextFind("bridge-agent-gone"), NULL, NULL);   // dom0's one notice of this end
                     DeleteFile(reasonPath);
                     g_NotifBridgePid = 0;
                     g_NotifLaunchPending = TRUE;
@@ -5863,16 +5864,21 @@ static void NotifBridgeSupervise(void)
                 // A BRIDGE THAT CANNOT FORWARD SAYS SO AND SHUTS DOWN; THE GUEST'S OWN TOASTS TAKE OVER. Owner 2026-11-28:
                 // «if bridge cannot forward, it shold emit an error and shut down, then we go for normal guest toasts
                 // indeed.» Each such end is ONE ERROR here and nothing from the death reporter: a stand-down on an
-                // explicit Deny (the bridge sent that setting's notice itself) or a lost dom0 connection (no row of
-                // notifytexts.h names it, so dom0 is told nothing). The hold sees the bridge down: toasts are shown.
+                // explicit Deny (the bridge sent that setting's notice itself) or a lost dom0 connection (the row
+                // bridge-cannot-forward, one notice per boot under the id all bridge-stopped rows share; queued, it is
+                // shown as a guest window at once and re-worded when a later boot sends it - notifhost's one-shot). The
+                // hold sees the bridge down: toasts are shown.
                 else if (0 == wcsncmp(reason, L"listener-denied-", 16))
                     LogError("QGANOTIFSTANDDOWN the bridge pid %lu stood down: %s - it cannot forward without notification "
                         L"access, not relaunched, guest toasts take the window path; its own notice names the setting",
                         g_NotifBridgePid, reason);
                 else if (0 == wcscmp(reason, L"cannot-forward"))
+                {
                     LogError("QGANOTIFCANNOTFORWARD the bridge pid %lu shut down: it cannot forward (bridge.log names why) - "
                         L"not relaunched, guest toasts take the window path until the next agent start",
                         g_NotifBridgePid);
+                    QerrReportText(QerrTextFind("bridge-cannot-forward"), NULL, NULL);   // dom0's one notice of this end
+                }
                 else
                     // It said so in its exit-reason file: not a death. Nothing is relaunched and nothing is reported
                     // to dom0.
@@ -5957,6 +5963,7 @@ static void NotifBridgeSupervise(void)
             {
                 g_NotifNotReadyLogged = TRUE;
                 LogError("QGANOTIFLAUNCHFAIL bridge launch failed, toasts show as guest windows");
+                QerrReportText(QerrTextFind("bridge-launch-failed"), NULL, NULL);   // dom0's one notice of this end
             }
         }
         // else: an instance of this launch was adopted and has exited already; the wait its exit re-armed stands.
@@ -6119,6 +6126,7 @@ static void NotifBridgeSupervise(void)
             LogError("QGANOTIFNOTREADY no notification bridge instance published its pid within %I64u ms of the %s: "
                 L"not relaunched, guest toasts take the window path (task " NOTIF_TASK_NAME L")",
                 now - g_NotifLastLaunch, g_NotifBridgeExitedAt != 0 ? L"exit it should have replaced" : L"launch");
+            QerrReportText(QerrTextFind("bridge-not-ready"), NULL, NULL);   // dom0's one notice of this end
         }
         return;
     }
@@ -6141,6 +6149,7 @@ static void NotifBridgeSupervise(void)
             L"(QGANOTIFIPC above) - it could not forward without losing or doubling toasts; guest toasts take the "
             L"window path until the next agent start",
             (!g_NotifAlive || !g_NotifReadyEvt) ? L"liveness mutex and ready event were" : L"toast-hold section and verdict event were");
+        QerrReportText(QerrTextFind("bridge-not-launched"), NULL, NULL);   // dom0's one notice of this end
         return;
     }
     g_NotifLaunched = TRUE;
