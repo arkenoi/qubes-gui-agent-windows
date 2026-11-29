@@ -104,6 +104,14 @@ extern "C" {
  * and its presence is exactly "this boot". The PowerShell twin (guest/qwt-notify-error.ps1) mints
  * and reads the same key, so a script and the agent share one boot identity. */
 #define QERR_BOOT_KEY "SOFTWARE\\Invisible Things Lab\\Qubes Tools\\NotifyErrBoot"
+/* THE MINT LOCK: one named mutex, the PowerShell twin's too ($script:QwtNotifyBootMintMutex), held by every minter
+ * across the token's read, mint and write, so the first minter of a boot writes the one token and every later process
+ * reads it - two minters at once would otherwise each keep their own, and a notice recorded under one would be sent
+ * again under the other. Global, so the agent in the console session and a service in session 0 take one object.
+ * Created by whichever minter comes first, always with this DACL: SYSTEM and the Administrators, the tokens that can
+ * write QERR_BOOT_KEY. */
+#define QERR_BOOT_MINT_MUTEX "Global\\QwtNotifyErrBootMint"
+#define QERR_BOOT_MINT_SDDL "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 /* In the same volatile key, the CURRENT agent life's token (REG_QWORD): minted and written by every agent start
  * (QerrInit), never by the PowerShell twin, read only by notifhost's one-shot - which runs as the user - to tell a
  * notice of this agent life from one of an earlier life (E3-F2). */

@@ -42,6 +42,7 @@
 
 #ifdef QERR_AGENT_LAYER
 #include <windows.h>
+#include <sddl.h>        /* ConvertStringSecurityDescriptorToSecurityDescriptorA: the mint lock's DACL */
 #include <strsafe.h>
 #include <log.h>
 #include "errbox.h"
@@ -383,17 +384,33 @@ static unsigned long long PlatTokenMint(void)
  * without a boot identity neither once-per-boot nor the per-boot cap can be honoured, and silently
  * guessing would either storm dom0 or swallow errors. QerrReport turns 0 into a loud failure.
  *
- * The mint race is resolved FAIL-OPEN on purpose: if two processes mint at once one may briefly
- * read its own value, costing at most one duplicate notification. A duplicate is a nuisance; a
- * suppressed ACTION error is the defect this whole route exists to prevent. */
+ * THE MINT LOCK (QERR_BOOT_MINT_MUTEX) is held across the read, the mint and the write, so the
+ * first minter of a boot writes the one token and every later process reads it. A lock that
+ * cannot be created or opened is 0, as a key that cannot be opened is; a holder that died leaves
+ * it abandoned, and the wait still acquires it. */
 static long long PlatBootStamp(void)
 {
     static volatile LONG64 s_cached = 0;
+    SECURITY_ATTRIBUTES sa = { (DWORD)sizeof(sa), NULL, FALSE };
+    PSECURITY_DESCRIPTOR sd = NULL;
+    HANDLE lock = NULL;
     HKEY key = NULL;
-    DWORD disp = 0, type = 0, cb = (DWORD)sizeof(LONG64);
+    DWORD disp = 0, type = 0, cb = (DWORD)sizeof(LONG64), waited = 0;
     LONG64 token = 0;
 
     if (s_cached) return (long long)s_cached;
+
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(QERR_BOOT_MINT_SDDL, SDDL_REVISION_1, &sd, NULL))
+        return 0;
+    sa.lpSecurityDescriptor = sd;
+    lock = CreateMutexA(&sa, FALSE, QERR_BOOT_MINT_MUTEX);
+    LocalFree(sd);
+    if (!lock) return 0;
+    waited = WaitForSingleObject(lock, INFINITE);
+    if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) {
+        CloseHandle(lock);
+        return 0;
+    }
 
     /* KEY_WOW64_64KEY pins the NATIVE view. HKLM\SOFTWARE is WOW64-redirected, so a 32-bit caller
      * would otherwise mint its own token under Wow6432Node - and the agent (x64) and a 32-bit
@@ -401,23 +418,21 @@ static long long PlatBootStamp(void)
      * cross-language dedupe this key exists to provide. The PowerShell twin pins Registry64 for
      * the same reason. */
     if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, QERR_BOOT_KEY, 0, NULL, REG_OPTION_VOLATILE,
-                        KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, NULL, &key, &disp) != ERROR_SUCCESS)
-        return 0;
-
-    if (disp == REG_OPENED_EXISTING_KEY &&
-        RegQueryValueExA(key, "Token", NULL, &type, (LPBYTE)&token, &cb) == ERROR_SUCCESS &&
-        type == REG_QWORD && cb == (DWORD)sizeof(LONG64) && token != 0)
+                        KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, NULL, &key, &disp) == ERROR_SUCCESS)
     {
+        if (!(disp == REG_OPENED_EXISTING_KEY &&
+              RegQueryValueExA(key, "Token", NULL, &type, (LPBYTE)&token, &cb) == ERROR_SUCCESS &&
+              type == REG_QWORD && cb == (DWORD)sizeof(LONG64) && token != 0))
+        {
+            /* Mint. The token only ever needs to differ from the PREVIOUS boot's (PlatTokenMint). */
+            token = (LONG64)PlatTokenMint();
+            if (RegSetValueExA(key, "Token", 0, REG_QWORD, (const BYTE*)&token, sizeof(token)) != ERROR_SUCCESS)
+                token = 0;
+        }
         RegCloseKey(key);
-        InterlockedCompareExchange64(&s_cached, token, 0);
-        return (long long)s_cached;
     }
-
-    /* Mint. The token only ever needs to differ from the PREVIOUS boot's (PlatTokenMint). */
-    token = (LONG64)PlatTokenMint();
-    if (RegSetValueExA(key, "Token", 0, REG_QWORD, (const BYTE*)&token, sizeof(token)) != ERROR_SUCCESS)
-        token = 0;
-    RegCloseKey(key);
+    ReleaseMutex(lock);
+    CloseHandle(lock);
     if (!token) return 0;
     InterlockedCompareExchange64(&s_cached, token, 0);
     return (long long)s_cached;
