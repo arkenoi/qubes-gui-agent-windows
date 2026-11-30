@@ -1301,7 +1301,7 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
 // A plain toast card swaps in place instead of stacking and is never carried. FALSE = no override.
 BOOL ToastHoldCardInsets(IN const WINDOW_DATA* entry, OUT RECT* insets)
 {
-    BOOL have = FALSE, carried = FALSE, logGap = FALSE;
+    BOOL have = FALSE, carried = FALSE, logGap = FALSE, gateOpened = FALSE;
     int gap = 0;
     if (!g_ThActive || !entry || !insets) return FALSE;
     EnterCriticalSection(&g_ThLock);
@@ -1366,6 +1366,20 @@ BOOL ToastHoldCardInsets(IN const WINDOW_DATA* entry, OUT RECT* insets)
                 have = carried = TRUE;
             }
         }
+        // A MAPPED STACK WITH NO RUN FOR ITS CARDS KEEPS ITS LAST FRAME AND ITS GEOMETRY (ADR-toasts 13, owner 2026-11-28, C).
+        // A read the hold requested itself (an untitled card's re-read, a failed read's retry) lands with no frame gate armed,
+        // and with no run the crop falls to the union of every card: dom0 would be sent its geometry and a rebuilt buffer
+        // that holds only the rows carried from the last one, black elsewhere. Gated here as at a new frame
+        // (ToastHoldNoteFrame): the configure and the rebuild are withheld (main.c ToastGateHoldsGeometry) and the frames
+        // held until a read lays the cards out; past TH_HOLD_BOUND_MS ToastHoldDecide keeps them, with the ERROR.
+        if (!have && mask != 0 && n > 1 && entry->CreateSent && !entry->MapDeferred && e->SwapGateSince == 0)
+        {
+            e->SwapGateSince = GetTickCount64();
+            e->SwapGateFrames = 0;
+            e->Due = ThMinTick(e->Due, e->SwapGateSince + TH_HOLD_BOUND_MS);
+            ThRecomputeDueLocked();
+            gateOpened = TRUE;
+        }
         e->AppliedValid = have;
         e->AppliedMask = mask;
         e->AppliedCarry = carried;
@@ -1378,6 +1392,17 @@ BOOL ToastHoldCardInsets(IN const WINDOW_DATA* entry, OUT RECT* insets)
         LogInfo("QGATOASTCARDGAP hwnd=0x%x %d shown card(s) outside the shown run: a card kept out sits between "
             "cards that belong here, and one rectangle shows only the run with the bottom-most of them",
             (DWORD)(ULONG_PTR)entry->Handle, gap);
+    if (gateOpened)
+    {
+        const int claim = SendWindowFrameGate(entry->Handle);
+        if (claim == SEND_GATE_NEW)
+            LogInfo("QGATOASTGATE hwnd=0x%x frames gated at a read that laid out no run of its cards: this mapped stack's "
+                "frames, configure and rebuild are held until a read lays them out (ERROR past %u ms)",
+                (DWORD)(ULONG_PTR)entry->Handle, (unsigned)TH_HOLD_BOUND_MS);
+        else if (claim == SEND_GATE_REFUSED)
+            LogWarning("QGATOASTGATELATE hwnd=0x%x no frame-gate slot is free: its frames are still not copied, but its "
+                "configure and buffer rebuild are not withheld", (DWORD)(ULONG_PTR)entry->Handle);
+    }
     return have;
 }
 
