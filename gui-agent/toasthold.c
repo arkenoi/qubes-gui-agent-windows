@@ -147,6 +147,8 @@ typedef struct _TH_ENTRY
     BOOL      CarryExcl;
     BOOL      StackShown;             // the last pass showed this window for the cards above a bottom card it keeps out
     BOOL      StackPendingShown;      // ...and that bottom card awaits its verdict (the window is mapped)
+    ULONGLONG LayoutWaitSince;        // a stack dom0 has not mapped first waited for the crop of its cards (0: not waiting)
+    BOOL      LayoutWaitLate;         // that wait's ERROR was logged
     ULONGLONG LastUse;
 } TH_ENTRY;
 
@@ -595,7 +597,9 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
     UINT32 notifForLog = 0;
     int readStatus = TH_READ_NONE;
     UINT noCardReads = 0;
-    BOOL stackChanged = FALSE, stackOverride = FALSE, stackBottomPending = FALSE;
+    BOOL stackChanged = FALSE, stackOverride = FALSE, stackBottomPending = FALSE, layoutLate = FALSE;
+    ULONGLONG layoutDue = 0, layoutMs = 0;
+    UINT layoutApplied = 0;
     int stackN = 0;
     UINT stackMask = 0;
     ULONGLONG stackDue = 0;
@@ -892,6 +896,33 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
         e->StackMask = 0;
         e->StackMaskN = e->StackCount;
     }
+    // A NEW STACK WAITS FOR THE READ THAT LAYS OUT ITS CARDS (ADR-toasts 13, owner 2026-11-28, 1(a)). A stacked window dom0
+    // has not mapped, with a card kept out, is mapped only with the crop for exactly these cards applied; mapped with any
+    // other - the union of every card when no run could be laid out (a card rect outside the window) - it would show the
+    // card kept out beside dom0's notification. The crop is applied before this decision, so on the pass a card's verdict
+    // changes it can be the previous one: held that pass and re-driven at once (stackChanged). Before the shown mark below,
+    // so a toast never mapped stays the no-banner scan's to claim. Past TH_HOLD_BOUND_MS it is the ERROR, with no upper bound.
+    if (out.Decision == ThDecShow && entry->MapDeferred && e->StackCount > 1 && stackMask != 0 &&
+        !(e->AppliedValid && e->AppliedMask == stackMask))
+    {
+        out.Decision = ThDecHold;
+        stackOverride = FALSE;
+        stackBottomPending = FALSE;
+        layoutApplied = e->AppliedValid ? e->AppliedMask : 0;
+        if (e->LayoutWaitSince == 0) e->LayoutWaitSince = now;
+        if (!e->LayoutWaitLate && now - e->LayoutWaitSince >= TH_HOLD_BOUND_MS)
+        {
+            e->LayoutWaitLate = TRUE;
+            layoutLate = TRUE;
+            layoutMs = now - e->LayoutWaitSince;
+        }
+        if (!e->LayoutWaitLate) layoutDue = e->LayoutWaitSince + TH_HOLD_BOUND_MS;
+    }
+    else
+    {
+        e->LayoutWaitSince = 0;
+        e->LayoutWaitLate = FALSE;
+    }
     // Every pass: ToastHoldNoteChanged gates the swap edge of a window shown for its upper cards as it does a shown banner's.
     e->StackShown = stackOverride;
     e->StackPendingShown = stackBottomPending;
@@ -1070,6 +1101,8 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
         e->Due = ThMinTick(e->Due, e->SwapGateSince + TH_HOLD_BOUND_MS);
     if (stackDue)
         e->Due = ThMinTick(e->Due, stackDue);   // a stacked card still being decided: its verdict, or its bound
+    if (layoutDue)
+        e->Due = ThMinTick(e->Due, layoutDue);  // the layout wait's ERROR
     ThRecomputeDueLocked();
     LeaveCriticalSection(&g_ThLock);
 
@@ -1110,6 +1143,10 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
             L"(%lu held, lastRead=%s readFails=%u queueFails=%u, queued bridge id=%lu): released with a full repaint - no newer "
             L"bridged or forwarded record claims the change", hw, (unsigned long long)settleMs, (ULONG)settleFrames,
             ThReadStatusName(readStatus), readFails, queueFails, (ULONG)dom0Notif);
+    if (layoutLate)
+        LogError("QGATOASTLAYOUTLATE hwnd=0x%x a stack dom0 has not mapped waited %llu ms for the crop of its cards (n=%d, kept "
+            L"out 0x%x, applied crop 0x%x, 0 = none): it stays unmapped until a read lays them out", hw,
+            (unsigned long long)layoutMs, stackN, stackMask, layoutApplied);
     if (ungated || settleReleased || swapOwed)
     {
         EnterCriticalSection(&g_ThLock);
