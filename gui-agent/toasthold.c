@@ -145,7 +145,7 @@ typedef struct _TH_ENTRY
     int       AppliedGap;
     LONG      CarryShownH, CarryBottom, CarryLeft, CarryRight, CarryW, CarryH;
     BOOL      CarryExcl;
-    BOOL      StackShown;             // the last pass showed this window for the cards above a suppressed bottom card
+    BOOL      StackShown;             // the last pass showed this window for the cards above a bottom card it keeps out
     ULONGLONG LastUse;
 } TH_ENTRY;
 
@@ -594,7 +594,7 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
     UINT32 notifForLog = 0;
     int readStatus = TH_READ_NONE;
     UINT noCardReads = 0;
-    BOOL stackChanged = FALSE, stackOverride = FALSE;
+    BOOL stackChanged = FALSE, stackOverride = FALSE, stackBottomPending = FALSE;
     int stackN = 0;
     UINT stackMask = 0;
     ULONGLONG stackDue = 0;
@@ -843,8 +843,8 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
             stackNotif[k] = sc->NotifId;
             stackVerdict[k] = sc->Verdict;
         }
-        if (e->Core.Phase == ThPhaseDecided && e->Core.Decision == ThDecSuppress)
-            mask |= 1u << (e->StackCount - 1);      // the bottom card's own toast went to dom0
+        if ((e->Core.Phase == ThPhaseDecided && e->Core.Decision == ThDecSuppress) || e->Core.Phase == ThPhaseHolding)
+            mask |= 1u << (e->StackCount - 1);      // the bottom card's own toast went to dom0, or is still undecided
         // A stacked card read before its title was built cannot be matched: read it again on the recheck
         // tick, and ONLY until its bound - a timed re-read keeps a banner on screen (TOASTBANNERLOSTONDIRECTPATH),
         // so this is at most TH_BANNER_END_MS / TH_HOLD_RECHECK_MS reads per card, never a standing poll.
@@ -864,6 +864,18 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
         {
             out.Decision = ThDecShow;
             stackOverride = TRUE;
+        }
+        // A BOTTOM CARD STILL UNDECIDED UNDER SHOWN ONES (ADR-toasts 13: a toast waiting for its verdict does not unmap the
+        // toasts already shown). A card the shell inserts below a shown toast is this window's own card now, held for its
+        // verdict and kept out of the crop; the window stays mapped for the cards above it. While that crop is not yet the
+        // applied one, the settle hold keeps dom0's last frame of the shown cards (R1). A window that was not shown maps
+        // for its upper cards only once that crop is applied, as above.
+        else if (out.Decision == ThDecHold && (all & ~mask) != 0 &&
+                 (shownBefore || e->StackShown || (e->AppliedValid && e->AppliedMask == mask)))
+        {
+            out.Decision = ThDecShow;
+            stackOverride = TRUE;
+            stackBottomPending = TRUE;
         }
         stackApplied = e->AppliedInsets;
         stackAppliedValid = e->AppliedValid;
@@ -1194,7 +1206,8 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
         break;
     case ThEvContentChanged:
         LogInfo("QGATOASTHOLD hwnd=0x%x content changed in place: new ident=%016llx s=%016llx t=%016llx m=%016llx - held again "
-            L"for its own verdict (the window stays unmapped until then)", hw, hc, hs, ht, hm);
+            L"for its own verdict (%s)", hw, hc, hs, ht, hm,
+            stackOverride ? L"kept out of this window until then; the cards above it stay shown" : L"the window stays unmapped until then");
         break;
     default:
         break;
@@ -1218,7 +1231,9 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
             stackN > 0 && ((stackMask >> (stackN - 1)) & 1) ? L"out" : L"shown", cards,
             stackAppliedValid ? (stackAppliedCarry ? L"carry" : L"fresh") : L"none",
             (long)stackApplied.left, (long)stackApplied.top, (long)stackApplied.right, (long)stackApplied.bottom, stackGap,
-            stackOverride ? L" - the bottom card's toast went to dom0, this window shows the cards above it" : L"");
+            !stackOverride ? L"" : stackBottomPending ?
+                L" - the bottom card's toast awaits its verdict, this window shows the cards above it" :
+                L" - the bottom card's toast went to dom0, this window shows the cards above it");
         PokeWindowTrackingFor(entry->Handle);
     }
 
@@ -1252,8 +1267,8 @@ BOOL ToastHoldCardInsets(IN const WINDOW_DATA* entry, OUT RECT* insets)
         UINT mask = 0;
         for (int k = 0; k < n - 1; k++)
             if (e->Stack[k].Excluded) mask |= 1u << k;
-        if (e->Core.Phase == ThPhaseDecided && e->Core.Decision == ThDecSuppress)
-            mask |= 1u << (n - 1);
+        if ((e->Core.Phase == ThPhaseDecided && e->Core.Decision == ThDecSuppress) || (e->Core.Phase == ThPhaseHolding && n > 1))
+            mask |= 1u << (n - 1);              // ToastHoldDecide's bottom-card rule: kept out when dom0 has it or it is undecided
         if (fresh)
         {
             TI_CARD_BOX raw = { e->StackRaw.left, e->StackRaw.top, e->StackRaw.right, e->StackRaw.bottom };
@@ -1337,14 +1352,15 @@ void ToastHoldNoteChanged(IN HWND window)
         // is not rebuilt into dom0 half-built. A read that lands naming the same cards (a move, not a swap) releases it
         // at once; median read latency is 218 ms.
         //
-        // ONLY FOR A SETTLED, SHOWN BANNER (decided Show, or shown for the cards above a suppressed bottom card:
-        // StackShown). A banner sliding in is in Holding and unmapped; gating its every move would owe a repaint storm.
+        // ONLY FOR A SHOWN BANNER (decided Show, or shown for the cards above a bottom card it keeps out - suppressed or
+        // still held for its verdict: StackShown). A banner sliding in is in Holding and unmapped; gating its every move
+        // would owe a repaint storm.
         //
         // NEVER FOR A WINDOW CLASSED NOT-A-BANNER. ThRequestReadLocked above returns at once for it, so the read that
         // is the hold's only release is never requested and it would hold to TH_HOLD_BOUND_MS (measured 2026-11-24,
         // crop-before-map on b848fded: 0x4018e "not a toast banner", then "frames resumed after 2 held, swap gate open
         // 3000 ms" per card - dom0 kept the old stack for 3 s while the new card was on the guest).
-        gateSwap = (e->Core.Phase == ThPhaseDecided && (e->Core.Decision == ThDecShow || e->StackShown) && !e->NotBanner);
+        gateSwap = (((e->Core.Phase == ThPhaseDecided && e->Core.Decision == ThDecShow) || e->StackShown) && !e->NotBanner);
         // EVERY DECIDED BANNER ARMS THE DEADLINE, NOT ONLY A SHOWN ONE. This is the toast loss that
         // kept coming back (findings/issues.md TOASTBANNERLOSTONDIRECTPATH, four times, last on
         // 2026-11-07 02:45:49Z as toast-hold S3i-2=LOST with its pair 838 ms apart - inside the first
@@ -1361,7 +1377,7 @@ void ToastHoldNoteChanged(IN HWND window)
         // The hold's own contract (toasthold.h: "a suppressed banner is re-examined on every pass ...
         // shown after all when the bridge turns its record to `window`") is only reachable if something
         // wakes the main loop, and for a suppressed banner nothing did.
-        if (e->Core.Phase == ThPhaseDecided)
+        if (e->Core.Phase == ThPhaseDecided || gateSwap)
         {
             if (gateSwap)
             {
