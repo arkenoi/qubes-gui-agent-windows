@@ -10349,12 +10349,9 @@ static void StartDismissNotifyUser(void)
         LogError("QGASTARTDISMISS: CreateProcess(notifhost --notify-file) failed (0x%x) - the user is not told why Start closed", GetLastError());
 }
 
-// TRUE when the foreground window belongs to StartMenuExperienceHost or SearchHost (image read fresh - see ShellHostKindOfProcess).
-// This is the GUARD - "Start or Search has the input" - and nothing more. It used to ALSO report the
-// focused window via GetGUIThreadInfo, because the focused window was the posted Escape's target;
-// that whole mechanism is gone (see the note above DismissHiddenStartSurface), so the out-parameter
-// went with it rather than being left to be passed NULL by its only caller.
-static BOOL StartOrSearchHoldsForeground(OUT DWORD* fgPid)
+// TRUE when the foreground window belongs to StartMenuExperienceHost or SearchHost (image read fresh - see
+// ShellHostKindOfProcess): "Start or Search has the input". An open Start holds it in either host.
+BOOL StartOrSearchHoldsForeground(OUT DWORD* fgPid)
 {
     *fgPid = 0;
     HWND fg = GetForegroundWindow();

@@ -1627,23 +1627,41 @@ static DWORD HandleClose(IN HWND window)
 {
     LogDebug("0x%x", window);
 
-    // START AND ITS SEARCH VIEW IGNORE SC_CLOSE: dom0's titlebar X on the Start window did nothing (owner, 26300,
-    // 4.3.46.1419, 2026-11-20). Both are light-dismiss surfaces that Windows closes when activation leaves them,
-    // which is how the hidden-Start dismissal closes Start (main.c StartOpeningExamine), so the close is the same
-    // here: the foreground goes to the shell desktop. No keystroke - nothing injects input to close Start.
+    // START AND ITS SEARCH VIEW IGNORE SC_CLOSE, and an open Start keeps the foreground from us. The taskbar's own
+    // Start command (SC_TASKLIST to Shell_TrayWnd) toggles Start: it closes an open Start, and it OPENS Start when
+    // Start is closed or when the search view is shown alone. An open Start holds the foreground in its own host or in
+    // SearchHost. So the command is posted only for a Start window while one of those hosts holds the foreground, and
+    // never while a third-party Start replacement is known present (it may own that command). No keystroke - nothing
+    // injects input to close Start.
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
     const SHELL_SURFACE_KIND kind = pid ? ShellHostKindOfProcess(pid) : ShellSurfaceNone;
-    if (kind == ShellSurfaceStart || kind == ShellSurfaceSearch)
+    if (kind == ShellSurfaceStart)
+    {
+        DWORD fgPid = 0;
+        const BOOL startHolds = StartOrSearchHoldsForeground(&fgPid);
+        const BOOL replacement = StartReplacementKnown() && StartReplacementPresent();
+        const HWND tray = FindWindow(L"Shell_TrayWnd", NULL);
+        if (startHolds && !replacement && tray && PostMessage(tray, WM_SYSCOMMAND, SC_TASKLIST, 0))
+            LogInfo("QGASTARTCLOSE 0x%x: dom0 closed the Start window - the taskbar's Start toggle was posted", window);
+        else
+            LogWarning("QGASTARTCLOSE 0x%x: dom0 closed the Start window, but its toggle was not posted (Start holds the "
+                "foreground %d, replacement %d, taskbar 0x%x)", window, startHolds, replacement, tray);
+        return ERROR_SUCCESS;
+    }
+
+    // The search view shown alone: the taskbar's command would open Start over it, so activation goes to the shell
+    // desktop instead - a light-dismiss surface closes when activation leaves it.
+    if (kind == ShellSurfaceSearch)
     {
         const HWND shell = GetShellWindow();
         FOREGROUND_HOW how = FOREGROUND_REFUSED;
         if (shell && ApplyForeground(shell, &how))
-            LogInfo("QGASTARTCLOSE 0x%x: dom0 closed the %s window - activation returned to the shell desktop 0x%x",
-                window, kind == ShellSurfaceStart ? L"Start" : L"search", shell);
+            LogInfo("QGASTARTCLOSE 0x%x: dom0 closed the search window - activation returned to the shell desktop 0x%x",
+                window, shell);
         else
-            LogWarning("QGASTARTCLOSE 0x%x: dom0 closed the %s window, but activation to the shell desktop 0x%x was "
-                "refused - it stays open", window, kind == ShellSurfaceStart ? L"Start" : L"search", shell);
+            LogWarning("QGASTARTCLOSE 0x%x: dom0 closed the search window, but activation to the shell desktop 0x%x was "
+                "refused - it stays open", window, shell);
         return ERROR_SUCCESS;
     }
 

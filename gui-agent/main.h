@@ -61,6 +61,9 @@ extern HWND volatile g_Dom0FocusWindow;
  * than a suppressed surface holding focus, which is reported. See QgaMenuKeyPolicy. */
 BOOL StartReplacementKnown(void);
 BOOL StartReplacementPresent(void);
+
+/* TRUE when a Start or Search host holds the foreground; *fgPid is the foreground window's process (0 if none). */
+BOOL StartOrSearchHoldsForeground(OUT DWORD* fgPid);
 extern volatile BOOL g_OnSecureDesktop;
 // Window currently being dragged with a held mouse button (input path); NULL when none.
 // Suppresses per-window PrintWindow recapture for that window - see its definition.
