@@ -147,6 +147,13 @@ typedef struct _TH_ENTRY
     BOOL      CarryExcl;
     BOOL      StackShown;             // the last pass showed this window for the cards above a bottom card it keeps out
     BOOL      StackPendingShown;      // ...and that bottom card awaits its verdict (the window is mapped)
+    // A stack dom0 has never shown waits unmapped for a read that lays out its cards (ToastHoldDecide, ADR-toasts 13).
+    // LayoutWaitSince: the first waiting pass, 0 when not waiting; while set, nothing in the window is marked shown and its
+    // `window` records are claimed for the bridge at every end of the banner. LayoutWaitLate: its one ERROR was logged.
+    // ShownOnce: dom0 mapped this window, or a pass decided Show (its toasts are marked shown); such a window never waits.
+    ULONGLONG LayoutWaitSince;
+    BOOL      LayoutWaitLate;
+    BOOL      ShownOnce;
     ULONGLONG LastUse;
 } TH_ENTRY;
 
@@ -174,7 +181,7 @@ static TH_CONSUMED g_ThCons;
 typedef struct _TH_ENDED { TOAST_IDENT Ident; ULONGLONG At; } TH_ENDED;
 static TH_ENDED g_ThEnded[TH_ENDED_SLOTS];
 static int g_ThEndedNext = 0;
-typedef struct _TH_END_ITEM { LONG Seq; UINT32 NotifId; LONG Held; BOOL Won; UINT64 Ident; } TH_END_ITEM;
+typedef struct _TH_END_ITEM { LONG Seq; UINT32 NotifId; LONG Held; BOOL Won; BOOL FromWindow; UINT64 Ident; } TH_END_ITEM;
 typedef struct _TH_END_REPORT
 {
     int Claims;
@@ -203,17 +210,25 @@ static LONG ThClaimSeq(IN LONG seq, IN LONG from, IN LONG to, OUT BOOL* won)
 }
 
 // g_ThLock held. One record whose banner ended unshown: claimed for the bridge.
-static void ThEndClaimLocked(IN LONG seq, IN UINT32 notifId, IN UINT64 ident, IN OUT TH_END_REPORT* rep)
+// heldWindow: a record this window held unshown while its cards waited for their layout (ToastHoldDecide). A `window`
+// record is then claimed too, as ADR-toasts 13 orders for a banner that ended unshown, whatever its verdict: nothing
+// marked it shown, so the bridge still lists it and forwards it once it reads `bridge`.
+static void ThEndClaimLocked(IN LONG seq, IN UINT32 notifId, IN UINT64 ident, IN BOOL heldWindow, IN OUT TH_END_REPORT* rep)
 {
-    BOOL won = FALSE;
+    BOOL won = FALSE, fromWindow = FALSE;
     LONG held;
     if (!seq) return;
     if (!g_ThIpc || !g_ThBridgeUp) { ThConsumedRemove(&g_ThCons, seq); return; }   // no bridge: as before (a lesser problem)
     held = ThClaimSeq(seq, TH_VERDICT_PENDING, TH_VERDICT_BRIDGE, &won);
+    if (!won && heldWindow && held == TH_VERDICT_WINDOW)
+    {
+        fromWindow = TRUE;
+        held = ThClaimSeq(seq, TH_VERDICT_WINDOW, TH_VERDICT_BRIDGE, &won);
+    }
     if (rep->Claims < TOAST_CARDS_MAX + 1)
     {
         TH_END_ITEM* it = &rep->Claim[rep->Claims++];
-        it->Seq = seq; it->NotifId = notifId; it->Held = held; it->Won = won; it->Ident = ident;
+        it->Seq = seq; it->NotifId = notifId; it->Held = held; it->Won = won; it->FromWindow = fromWindow; it->Ident = ident;
     }
 }
 
@@ -221,16 +236,21 @@ static void ThEndClaimLocked(IN LONG seq, IN UINT32 notifId, IN UINT64 ident, IN
 // the bridge, an identity with no record is remembered.
 static void ThEndUnshownLocked(IN TH_ENTRY* e, IN ULONGLONG now, OUT TH_END_REPORT* rep)
 {
+    const BOOL layoutHeld = (e->LayoutWaitSince != 0);
     if (e->NotBanner) return;
     if (e->Core.Phase == ThPhaseHolding && e->Core.RecordSeq)
-        ThEndClaimLocked(e->Core.RecordSeq, e->Core.NotifId, e->Core.Ident, rep);
+        ThEndClaimLocked(e->Core.RecordSeq, e->Core.NotifId, e->Core.Ident, FALSE, rep);
+    else if (layoutHeld && e->Core.Phase == ThPhaseDecided && e->Core.Decision == ThDecShow && e->Core.RecordSeq)
+        ThEndClaimLocked(e->Core.RecordSeq, e->Core.NotifId, e->Core.Ident, TRUE, rep);
     else if (e->Core.RecordSeq == 0 && e->IdentValid &&
              (e->Core.Phase == ThPhaseHolding || (e->Core.Phase == ThPhaseDecided && e->Core.Ended)))
         ThRememberEndedLocked(&e->Ident, now, rep);
     for (int k = 0; k < e->StackCount - 1 && k < TOAST_CARDS_MAX; k++)
     {
         const TH_STACK_CARD* sc = &e->Stack[k];
-        if (sc->Seq && sc->Verdict == TH_VERDICT_PENDING) ThEndClaimLocked(sc->Seq, sc->NotifId, sc->Ident.Combined, rep);
+        if (sc->Seq && sc->Verdict == TH_VERDICT_PENDING) ThEndClaimLocked(sc->Seq, sc->NotifId, sc->Ident.Combined, FALSE, rep);
+        else if (layoutHeld && sc->Seq && sc->Verdict == TH_VERDICT_WINDOW && !sc->Excluded)
+            ThEndClaimLocked(sc->Seq, sc->NotifId, sc->Ident.Combined, TRUE, rep);
         else if (!sc->Seq && sc->Excluded) ThRememberEndedLocked(&sc->Ident, now, rep);
     }
 }
@@ -449,9 +469,10 @@ static const WCHAR* ThVerdictName(IN LONG v)
 static void ThLogEndReport(IN HWND window, IN const WCHAR* how, IN const TH_END_REPORT* rep)
 {
     for (int i = 0; i < rep->Claims; i++)
-        LogError("QGATOASTCLAIM hwnd=0x%x id=%lu seq=%ld ident=%016llx banner %s unshown with no verdict: claim pending->bridge %s, record "
+        LogError("QGATOASTCLAIM hwnd=0x%x id=%lu seq=%ld ident=%016llx banner %s unshown %s: claim %s->bridge %s, record "
             L"now %s - %s", (DWORD)(ULONG_PTR)window, (ULONG)rep->Claim[i].NotifId, rep->Claim[i].Seq, (unsigned long long)rep->Claim[i].Ident,
-            how, rep->Claim[i].Won ? L"WON by the agent" : L"LOST", ThVerdictName(rep->Claim[i].Held),
+            how, rep->Claim[i].FromWindow ? L"before its cards were laid out" : L"with no verdict",
+            rep->Claim[i].FromWindow ? L"window" : L"pending", rep->Claim[i].Won ? L"WON by the agent" : L"LOST", ThVerdictName(rep->Claim[i].Held),
             TiVerdictSuppresses(rep->Claim[i].Held) ? L"NOT mapped; the bridge forwards this toast to dom0" :
             rep->Claim[i].Held == TH_VERDICT_WINDOW ? L"the bridge said window and the banner is gone: shown NOWHERE" :
             L"the record left the ring: shown NOWHERE");
@@ -477,7 +498,7 @@ static void ThClaimEndedLocked(IN ULONGLONG now, IN OUT TH_END_REPORT* rep)
         const int pick = TiSelect(cand, n, &g_ThEnded[i].Ident, &q);
         if (pick < 0) continue;
         ThConsumedAdd(&g_ThCons, recs[pick].Seq);
-        ThEndClaimLocked(recs[pick].Seq, recs[pick].NotifId, g_ThEnded[i].Ident.Combined, rep);
+        ThEndClaimLocked(recs[pick].Seq, recs[pick].NotifId, g_ThEnded[i].Ident.Combined, FALSE, rep);
         g_ThEnded[i].At = 0;
     }
 }
@@ -623,6 +644,8 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
     // thread has the HWND but not WINDOW_DATA, and must not call into the window code to get it).
     e->SeenW = (LONG)entry->Width;
     e->SeenH = (LONG)entry->Height;
+    if (entry->CreateSent && !entry->MapDeferred)
+        e->ShownOnce = TRUE;
 
     // Up = the bridge process is up AND its records section is one this agent can read. A section of another ABI (a mixed
     // install) yields no records at all, and with the claim design a banner whose record never comes is never mapped - so
@@ -738,6 +761,7 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
     const BOOL shownBefore = (e->Core.Phase == ThPhaseDecided && e->Core.Decision == ThDecShow);
     const UINT64 identBefore = e->Core.Ident;
     const UINT32 notifBeforeRelease = e->Core.NotifId;
+    const BOOL layoutWaitBefore = (e->LayoutWaitSince != 0);
 
     // THE CLAIM (ADR-toasts 13, "Claim, no timer"), made here because the core is pure. A pending record is turned by ONE
     // compare-exchange before anything is decided on it: pending -> window when this pass would map without a window
@@ -892,6 +916,52 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
         e->StackMask = 0;
         e->StackMaskN = e->StackCount;
     }
+    // A STACK dom0 HAS NEVER SHOWN MAPS ONLY WITH A CROP A READ BUILT FOR THESE CARDS (ADR-toasts 13: dom0 shows every card
+    // once, and a toast is never dropped). Until then the window stays unmapped and marks nothing shown, so the bridge still
+    // lists its `window` records, and every end of the banner claims them for the bridge (ThEndUnshownLocked, the release
+    // below, the read handler). A carried crop is an earlier read's geometry, never these cards'. layoutPath 1: the
+    // bottom card is shown here; 2: the bottom card's toast went to dom0 and the cards above it wait.
+    int layoutPath = 0;
+    BOOL layoutLate = FALSE;
+    const UINT layoutApplied = e->AppliedMask;
+    if (!e->NotBanner && !e->ShownOnce && entry->MapDeferred && e->StackCount > 1 && stackMask != 0 &&
+        !(e->AppliedValid && !e->AppliedCarry && e->AppliedMask == stackMask))
+    {
+        const UINT all = (1u << e->StackCount) - 1;
+        if (out.Decision == ThDecShow && !stackOverride)
+            layoutPath = 1;
+        else if (e->Core.Phase == ThPhaseDecided && e->Core.Decision == ThDecSuppress && (all & ~stackMask) != 0)
+            layoutPath = 2;
+    }
+    if (layoutPath == 1)
+        out.Decision = ThDecHold;
+    else if (layoutPath == 2 && stackOverride)
+    {
+        out.Decision = ThDecSuppress;
+        stackOverride = FALSE;
+    }
+    const ULONGLONG layoutWaitMs = e->LayoutWaitSince ? now - e->LayoutWaitSince : 0;
+    if (layoutPath)
+    {
+        if (e->LayoutWaitSince == 0)
+        {
+            e->LayoutWaitSince = now;
+            e->LayoutWaitLate = FALSE;
+        }
+        else if (!e->LayoutWaitLate && layoutWaitMs >= TH_HOLD_BOUND_MS)
+        {
+            e->LayoutWaitLate = TRUE;
+            layoutLate = TRUE;
+        }
+    }
+    else
+    {
+        e->LayoutWaitSince = 0;
+        e->LayoutWaitLate = FALSE;
+    }
+    const BOOL layoutEnded = layoutWaitBefore && !layoutPath;
+    if (out.Decision == ThDecShow)
+        e->ShownOnce = TRUE;             // this pass marks its toasts shown below
     // Every pass: ToastHoldNoteChanged gates the swap edge of a window shown for its upper cards as it does a shown banner's.
     e->StackShown = stackOverride;
     e->StackPendingShown = stackBottomPending;
@@ -905,7 +975,7 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
         for (int k = 0; k < e->StackCount - 1 && k < TOAST_CARDS_MAX; k++)
             if (identBefore != 0 && e->Stack[k].Ident.Combined == identBefore) stillShown = TRUE;
         if (stillShown) ThConsumedRemove(&g_ThCons, out.ReleaseSeq);
-        else ThEndClaimLocked(out.ReleaseSeq, notifBeforeRelease, identBefore, &endRep);
+        else ThEndClaimLocked(out.ReleaseSeq, notifBeforeRelease, identBefore, layoutWaitBefore, &endRep);
     }
     if (in.MatchFound) notifForLog = in.MatchNotifId;
     if (e->Core.NotifId) notifForLog = e->Core.NotifId;
@@ -956,6 +1026,8 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
             ThRequestReadLocked(e, now);
         else if (e->SwapGateReadPending && (e->SwapGateSince || e->SwapGateBound) && e->ReadQueueFails > 0 && since >= backoff)
             ThRequestReadLocked(e, now);   // the settle hold's read was REFUSED: nothing else re-requests it for a decided banner
+        else if (e->LayoutWaitSince && e->ReadQueueFails > 0 && since >= backoff)
+            ThRequestReadLocked(e, now);   // the same for a stack waiting for its layout
         // Whatever happened above, arm the moment the next attempt becomes due - anchored at the attempt
         // just made (or the refused one), so a refused request waits its back-off instead of spinning.
         if (!e->ReadInFlight && !e->NotBanner)
@@ -1070,6 +1142,8 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
         e->Due = ThMinTick(e->Due, e->SwapGateSince + TH_HOLD_BOUND_MS);
     if (stackDue)
         e->Due = ThMinTick(e->Due, stackDue);   // a stacked card still being decided: its verdict, or its bound
+    if (e->LayoutWaitSince && !e->LayoutWaitLate)
+        e->Due = ThMinTick(e->Due, e->LayoutWaitSince + TH_HOLD_BOUND_MS);   // the layout wait's ERROR, nothing else
     ThRecomputeDueLocked();
     LeaveCriticalSection(&g_ThLock);
 
@@ -1144,6 +1218,14 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
     else if (claimWant == TH_VERDICT_WINDOW)
         LogWarning("QGATOASTCLAIM hwnd=0x%x id=%lu seq=%ld ident=%016llx bridge down with the record pending: claim pending->window %s, "
             L"record now %s", hw, (ULONG)notifForLog, (LONG)claimSeq, hc, claimWon ? L"WON by the agent" : L"LOST", ThVerdictName(claimHeld));
+    if (layoutLate)
+        LogError("QGATOASTLAYOUTLATE hwnd=0x%x n=%d excluded=0x%x applied=%s/0x%x bottom=%s lastRead=%s readFails=%u queueFails=%u: no "
+            L"read laid out these cards in %llu ms; still unmapped, and its toasts go to dom0 if the banner ends", hw, stackN,
+            stackMask, stackAppliedValid ? (stackAppliedCarry ? L"carry" : L"fresh") : L"none", layoutApplied,
+            layoutPath == 2 ? L"dom0" : L"shown", ThReadStatusName(readStatus), readFails, queueFails, layoutWaitMs);
+    if (layoutEnded)
+        LogInfo("QGATOASTLAYOUT hwnd=0x%x waited %llu ms unmapped for a read to lay out its cards: %s", hw, layoutWaitMs,
+            out.Decision == ThDecShow ? L"laid out, shown" : L"the wait ended unshown");
     ThLogEndReport(entry->Handle, L"replaced in place or left the stack", &endRep);
     ThLogEndReport(victimWnd, L"evicted", &victimRep);
 
@@ -1369,14 +1451,14 @@ void ToastHoldNoteChanged(IN HWND window)
         //
         // ONLY FOR A SHOWN BANNER (decided Show, or shown for the cards above a bottom card it keeps out: suppressed,
         // StackShown, or held for its verdict, StackPendingShown). A banner sliding in is in Holding and unmapped; gating
-        // its every move would owe a repaint storm.
+        // its every move would owe a repaint storm. A stack waiting unmapped for its layout is not shown either.
         //
         // NEVER FOR A WINDOW CLASSED NOT-A-BANNER. ThRequestReadLocked above returns at once for it, so the read that
         // is the hold's only release is never requested and it would hold to TH_HOLD_BOUND_MS (measured 2026-11-24,
         // crop-before-map on b848fded: 0x4018e "not a toast banner", then "frames resumed after 2 held, swap gate open
         // 3000 ms" per card - dom0 kept the old stack for 3 s while the new card was on the guest).
         gateSwap = (((e->Core.Phase == ThPhaseDecided && (e->Core.Decision == ThDecShow || e->StackShown)) || e->StackPendingShown) &&
-                    !e->NotBanner);
+                    !e->NotBanner && e->LayoutWaitSince == 0);
         // EVERY DECIDED BANNER ARMS THE DEADLINE, NOT ONLY A SHOWN ONE. This is the toast loss that
         // kept coming back (findings/issues.md TOASTBANNERLOSTONDIRECTPATH, four times, last on
         // 2026-11-07 02:45:49Z as toast-hold S3i-2=LOST with its pair 838 ms apart - inside the first
@@ -1785,7 +1867,9 @@ void ToastHoldApplyIdentity(IN HWND window, IN LONG incarnation, IN TOAST_CARD_S
                     if (e->Stack[j].Ident.Combined != 0 && e->Stack[j].Ident.Combined == cardIdent[k].Combined) still = TRUE;
                 if (still) continue;
                 if (e->Stack[j].Seq && e->Stack[j].Verdict == TH_VERDICT_PENDING)
-                    ThEndClaimLocked(e->Stack[j].Seq, e->Stack[j].NotifId, e->Stack[j].Ident.Combined, &endRep);
+                    ThEndClaimLocked(e->Stack[j].Seq, e->Stack[j].NotifId, e->Stack[j].Ident.Combined, FALSE, &endRep);
+                else if (e->LayoutWaitSince && e->Stack[j].Seq && e->Stack[j].Verdict == TH_VERDICT_WINDOW && !e->Stack[j].Excluded)
+                    ThEndClaimLocked(e->Stack[j].Seq, e->Stack[j].NotifId, e->Stack[j].Ident.Combined, TRUE, &endRep);
                 else if (!e->Stack[j].Seq && e->Stack[j].Excluded)
                     ThRememberEndedLocked(&e->Stack[j].Ident, now, &endRep);
             }
