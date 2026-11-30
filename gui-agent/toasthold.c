@@ -995,7 +995,7 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
     // `pending` (pendingQueued): with no clock on either side it can become `bridge` at any moment until it is claimed
     // (ADR-toasts 13), and the frame no read has named may be that toast - said as an ERROR. Otherwise released with a
     // full repaint, and said loudly.
-    BOOL settleHold = FALSE, settleReleased = FALSE, settleLate = FALSE, settleKept = FALSE;
+    BOOL settleHold = FALSE, settleReleased = FALSE, settleLate = FALSE, settleKept = FALSE, settleCropStale = FALSE;
     ULONGLONG settleMs = 0;
     ULONG settleFrames = 0;
     const UINT readFails = e->ReadFails, queueFails = e->ReadQueueFails;
@@ -1021,7 +1021,8 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
         else
         {
             settleLate = TRUE;
-            if (dom0Queued || pendingQueued || (stackMask != 0 && !cropCurrent))
+            settleCropStale = (stackMask != 0 && !cropCurrent);
+            if (dom0Queued || pendingQueued || settleCropStale)
             {
                 e->SwapGateBound = 1;
                 settleKept = TRUE;
@@ -1096,12 +1097,19 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
             L"lastRead=%s readFails=%u queueFails=%u) and a newer record id=%lu is still PENDING: dom0 keeps its last frame until a "
             L"read names the cards", hw, (unsigned long long)settleMs, (ULONG)settleFrames, ThReadStatusName(readStatus), readFails,
             queueFails, (ULONG)pendingNotif);
+    // EVERY KEPT FRAME IS AN ERROR (ADR-toasts 13, owner 2026-11-28, C: every toast in that window keeps its last frame,
+    // with an ERROR) - whatever kept it: a newer record dom0 has, or a stacked window whose crop for its cards is not current.
+    else if (settleLate && settleKept)
+        LogError("QGATOASTGATELATE hwnd=0x%x no read named this banner's cards within %llu ms of its first held frame "
+            L"(%lu held, lastRead=%s readFails=%u queueFails=%u, queued bridge id=%lu, stack crop %s): dom0 keeps its last "
+            L"frame until a read names the cards", hw, (unsigned long long)settleMs,
+            (ULONG)settleFrames, ThReadStatusName(readStatus), readFails, queueFails, (ULONG)dom0Notif,
+            settleCropStale ? L"not current" : L"current");
     else if (settleLate)
         LogWarning("QGATOASTGATELATE hwnd=0x%x no read named this banner's cards within %llu ms of its first held frame "
-            L"(%lu held, lastRead=%s readFails=%u queueFails=%u, queued bridge id=%lu): %s", hw,
-            (unsigned long long)settleMs, (ULONG)settleFrames, ThReadStatusName(readStatus), readFails, queueFails,
-            (ULONG)dom0Notif, settleKept ? L"dom0 keeps its last frame until a read names the cards" :
-            L"released with a full repaint - no newer bridged or forwarded record claims the change");
+            L"(%lu held, lastRead=%s readFails=%u queueFails=%u, queued bridge id=%lu): released with a full repaint - no newer "
+            L"bridged or forwarded record claims the change", hw, (unsigned long long)settleMs, (ULONG)settleFrames,
+            ThReadStatusName(readStatus), readFails, queueFails, (ULONG)dom0Notif);
     if (ungated || settleReleased || swapOwed)
     {
         EnterCriticalSection(&g_ThLock);
