@@ -22,10 +22,10 @@
  *     one compare-exchange and the bridge forwards the toast, said as an ERROR (QGATOASTCLAIM); a banner
  *     that ends with no record is remembered and the record listed later is claimed (QGATOASTUNSHOWN).
  *     A toast NO banner showed (banners off, do-not-disturb, Notification Center open): a record no
- *     live banner holds, still pending or window without the shown mark, TH_BANNER_END_MS after its
- *     turn, is claimed for the bridge the same way (QGATOASTNOBANNER, the no-banner scan). Its turn is
- *     its listing, or - while a read banner occupies the shell's one banner window (FIFO queue, 6.9 s
- *     measured) - the moment the last such banner leaves.
+ *     live banner holds, still pending or window without the shown mark, is claimed for the bridge the
+ *     same way (QGATOASTNOBANNER, the no-banner scan) - TH_BANNER_END_MS after its listing, or, when a
+ *     read banner was ahead of it in the shell's queue, once the shell's measured queue bounds
+ *     (toastident.h) have passed. Every claim won for the bridge sets the claim event it waits on.
  *     Never lost, never double (ADR-toasts 13, "Claim, no timer"). Bridge not running or dying
  *     mid-hold: mapped at once. A suppressed banner is re-examined on every pass: it is shown after all
  *     when the bridge turns its record to `window` (the forward failed for good) or dies before dom0
@@ -63,9 +63,10 @@
 // the resolved g_NotifBridge (legacy_toasts already applied).
 void ToastHoldInit(IN BOOL bridgeGate);
 
-// Hand over the shared records section (mapped, header initialised by the caller with ThIpcInit) and
-// the auto-reset verdict event the bridge signals. Both stay owned by the caller for the process life.
-void ToastHoldAttachIpc(IN TH_IPC_HEADER* ipc, IN HANDLE verdictEvent);
+// Hand over the shared records section (mapped, header initialised by the caller with ThIpcInit), the
+// auto-reset verdict event the bridge signals, and the auto-reset claim event the bridge waits on (set
+// after every claim this side wins for the bridge). All stay owned by the caller for the process life.
+void ToastHoldAttachIpc(IN TH_IPC_HEADER* ipc, IN HANDLE verdictEvent, IN HANDLE claimEvent);
 
 // The event for the main loop's wait array (NULL when the hold is inactive).
 HANDLE ToastHoldVerdictEvent(void);

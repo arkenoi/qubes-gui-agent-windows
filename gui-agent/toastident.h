@@ -416,6 +416,15 @@ TI_INLINE int TiSelect(const TI_CANDIDATE* c, int n, const TOAST_IDENT* seen, TI
  * BOTH sides stop at it: the agent stops matching and scanning a record, and the bridge stops waiting for the agent's word
  * on a window record nobody showed (ADR-toasts 13). */
 #define TH_RECORD_TTL_MS    120000
+/* THE SHELL'S QUEUE, measured on the toast-hold harness's queued pairs (win11r, 55 runs 2026-11-22..30; S3i/S3ii/S3iii,
+ * the second toast fired 0.8 s after the first): a toast the shell queues behind a shown banner gets its own banner in
+ * place in that banner (most pairs), or as a new banner 0.07-6.85 s after that banner left (22 pairs), or - the shell
+ * deferring it (5 of 46 S3iii pairs) - 29.34-29.51 s after the toast was fired, which was 23.80-24.08 s after the banner
+ * ahead left; that banner had lived 6.05-6.09 s each time, so the data cannot tell which of the two the deferral counts
+ * from. The no-banner scan claims a queued toast only once both have passed, each the measured maximum plus
+ * TH_BANNER_END_MS, which also covers the late banner's first read (1.0 s on that rig). */
+#define TH_QUEUE_AFTER_END_MS  (24080 + TH_BANNER_END_MS)
+#define TH_QUEUE_AFTER_LIST_MS (29510 + TH_BANNER_END_MS)
 
 TI_INLINE BOOL TiVerdictSuppresses(LONG v) { return v == TH_VERDICT_BRIDGE || v == TH_VERDICT_FORWARDED; }
 

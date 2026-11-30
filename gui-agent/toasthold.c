@@ -156,6 +156,7 @@ static BOOL g_ThKnobOff = FALSE;     // ToastHoldDisable=1
 static BOOL g_ThActive = FALSE;      // the decision, once, at init
 static TH_IPC_HEADER* g_ThIpc = NULL;
 static HANDLE g_ThEvt = NULL;
+static HANDLE g_ThClaimEvt = NULL;  // set after every claim this side wins for the bridge; the bridge's main loop waits on it
 static volatile LONG g_ThBridgeUp = 0;
 // The ring's NextSeq when the bridge last DIED (0 = never): records at or below it belong to a dead instance, and a
 // `bridge`/`pending` it never confirmed reads as `window` (ThCoreDeadVerdict) - nobody will forward that toast.
@@ -191,14 +192,23 @@ static void ThRememberEndedLocked(IN const TOAST_IDENT* ident, IN ULONGLONG now,
     if (rep->Remembered < TOAST_CARDS_MAX + 1) rep->RememberedIdent[rep->Remembered++] = ident->Combined;
 }
 
-// g_ThLock held. One record whose banner ended unshown: claimed for the bridge (the ring's interlocked ops need no lock).
+// One claim of a ring record by this side (the ring's interlocked ops need no lock). A claim won for the bridge wakes it:
+// its next listing forwards the toast, and nothing else would make it list.
+static LONG ThClaimSeq(IN LONG seq, IN LONG from, IN LONG to, OUT BOOL* won)
+{
+    const LONG held = ThIpcClaimSeq(g_ThIpc, seq, from, to, won);
+    if (*won && to == TH_VERDICT_BRIDGE && g_ThClaimEvt) SetEvent(g_ThClaimEvt);
+    return held;
+}
+
+// g_ThLock held. One record whose banner ended unshown: claimed for the bridge.
 static void ThEndClaimLocked(IN LONG seq, IN UINT32 notifId, IN UINT64 ident, IN OUT TH_END_REPORT* rep)
 {
     BOOL won = FALSE;
     LONG held;
     if (!seq) return;
     if (!g_ThIpc || !g_ThBridgeUp) { ThConsumedRemove(&g_ThCons, seq); return; }   // no bridge: as before (a lesser problem)
-    held = ThIpcClaimSeq(g_ThIpc, seq, TH_VERDICT_PENDING, TH_VERDICT_BRIDGE, &won);
+    held = ThClaimSeq(seq, TH_VERDICT_PENDING, TH_VERDICT_BRIDGE, &won);
     if (rep->Claims < TOAST_CARDS_MAX + 1)
     {
         TH_END_ITEM* it = &rep->Claim[rep->Claims++];
@@ -240,11 +250,12 @@ static void ThEnsureLock(void)
 
 // ---- init / gate -------------------------------------------------------------------------------
 
-void ToastHoldAttachIpc(IN TH_IPC_HEADER* ipc, IN HANDLE verdictEvent)
+void ToastHoldAttachIpc(IN TH_IPC_HEADER* ipc, IN HANDLE verdictEvent, IN HANDLE claimEvent)
 {
     ThEnsureLock();
     g_ThIpc = ipc;
     g_ThEvt = verdictEvent;
+    g_ThClaimEvt = claimEvent;
 }
 
 HANDLE ToastHoldVerdictEvent(void)
@@ -493,18 +504,20 @@ static BOOL ThBannerBusyLocked(void)
     return FALSE;
 }
 
-typedef struct _TH_NOBANNER { LONG Seq; UINT32 NotifId; LONG From; LONG Held; BOOL Won; ULONGLONG AgeMs; ULONGLONG QueuedMs; } TH_NOBANNER;
+typedef struct _TH_NOBANNER { LONG Seq; UINT32 NotifId; LONG From; LONG Held; BOOL Won; ULONGLONG AgeMs; ULONGLONG LeftMs; ULONGLONG BoundMs; BOOL AtCap; } TH_NOBANNER;
 
 // g_ThLock held. THE TOAST NO BANNER SHOWED (ADR-toasts 13: never dropped). Nothing either side reads says "this toast has
 // no banner" - per-app banners off, do-not-disturb, an open Notification Center - so it is decided here, by the agent's
 // clock, the one side allowed one: a record that no live banner holds, still `pending`, or `window` with no shown mark,
-// TH_BANNER_END_MS after it became the shell's turn, is claimed for the bridge by one compare-exchange, and the bridge
-// forwards it. THE SHELL'S TURN: the shell can show banners one at a time, FIFO - a queued one appeared 6.9 s after its
-// toast (toastident.h, 2026-10-04 probe), about one banner life (p50 6.07 s) behind the one on screen - so while a read
-// banner occupies the window an unmatched record is QUEUED, not bannerless, and its 4.5 s starts when the last such banner
-// leaves (g_ThBusyEnd, set by ToastHoldEvict, which re-runs this scan). A window busy for half the TTL is not a queue: the
-// record is claimed then. A banner that turns up after a claim finds the record `bridge` and is suppressed - misrouted to
-// dom0, loudly, never lost or doubled. Arms g_ThScanDue for the next.
+// is claimed for the bridge by one compare-exchange once the shell's turn for its banner has passed, and the bridge
+// forwards it. THE SHELL'S TURN: a record that no read banner was ahead of has TH_BANNER_END_MS from its listing. A record
+// a read banner was ahead of - one left the shell's window after the listing (g_ThBusyEnd, set by ToastHoldEvict, which
+// re-runs this scan) - is QUEUED, not bannerless: the shell shows it when that banner leaves, or defers it, so it is
+// claimed only once both measured queue bounds (toastident.h) have passed, TH_QUEUE_AFTER_END_MS after that banner left and
+// TH_QUEUE_AFTER_LIST_MS after its own listing. A record still unshown TH_BANNER_END_MS short of the TTL - the window busy
+// all along, or the bounds reaching past it - is claimed then, while the bridge still waits for it. A banner that turns up
+// after a claim finds the record `bridge` and is suppressed - misrouted to dom0, loudly, never lost or doubled. Arms
+// g_ThScanDue for the next.
 static int ThScanUnbanneredLocked(IN ULONGLONG now, OUT TH_NOBANNER* out, IN int cap)
 {
     TH_IPC_RECORD recs[TH_IPC_RECORDS];
@@ -523,17 +536,26 @@ static int ThScanUnbanneredLocked(IN ULONGLONG now, OUT TH_NOBANNER* out, IN int
         const ULONGLONG arrival = r->ArrivalTick > now ? now : r->ArrivalTick;   // a future tick never defers it
         if (arrival < g_ThScanFloor || now - arrival >= TH_RECORD_TTL_MS) continue;
         if (ThSeqHeldLocked(r->Seq)) continue;
-        const ULONGLONG queueCap = arrival + TH_RECORD_TTL_MS / 2;
+        const ULONGLONG queueCap = arrival + TH_RECORD_TTL_MS - TH_BANNER_END_MS;
         if (busy && now < queueCap) { due = ThMinTick(due, queueCap); continue; }   // queued: the evict that frees the window re-scans
-        const ULONGLONG turn = (g_ThBusyEnd > arrival && now < queueCap) ? g_ThBusyEnd : arrival;
-        if (now < turn + TH_BANNER_END_MS) { due = ThMinTick(due, turn + TH_BANNER_END_MS); continue; }
+        const BOOL queued = g_ThBusyEnd > arrival;
+        ULONGLONG claimAt = arrival + TH_BANNER_END_MS;
+        if (queued)
+        {
+            const ULONGLONG afterEnd = g_ThBusyEnd + TH_QUEUE_AFTER_END_MS, deferred = arrival + TH_QUEUE_AFTER_LIST_MS;
+            claimAt = afterEnd > deferred ? afterEnd : deferred;
+            if (claimAt > queueCap) claimAt = queueCap;
+        }
+        if (now < claimAt) { due = ThMinTick(due, claimAt); continue; }
         BOOL won = FALSE;
-        const LONG held = ThIpcClaimSeq(g_ThIpc, r->Seq, from, TH_VERDICT_BRIDGE, &won);
+        const LONG held = ThClaimSeq(r->Seq, from, TH_VERDICT_BRIDGE, &won);
         if (n < cap)
         {
             out[n].Seq = r->Seq; out[n].NotifId = r->NotifId; out[n].From = from; out[n].Held = held; out[n].Won = won;
             out[n].AgeMs = now - arrival;
-            out[n].QueuedMs = turn - arrival;
+            out[n].LeftMs = queued ? g_ThBusyEnd - arrival : 0;
+            out[n].BoundMs = (busy ? queueCap : claimAt) - arrival;
+            out[n].AtCap = busy || claimAt == queueCap;
             n++;
         }
     }
@@ -546,9 +568,9 @@ static int ThScanUnbanneredLocked(IN ULONGLONG now, OUT TH_NOBANNER* out, IN int
 static void ThLogNoBanner(IN const TH_NOBANNER* nb, IN int n)
 {
     for (int i = 0; i < n; i++)
-        LogError("QGATOASTNOBANNER id=%lu seq=%ld no banner showed this toast within %llu ms of its listing (queued behind a shown "
-            L"banner for %llu ms, then bound %u ms): claim %s->bridge %s, record now %s - %s", (ULONG)nb[i].NotifId, nb[i].Seq,
-            nb[i].AgeMs, nb[i].QueuedMs, (unsigned)TH_BANNER_END_MS,
+        LogError("QGATOASTNOBANNER id=%lu seq=%ld no banner showed this toast within %llu ms of its listing (the banner ahead "
+            L"left %llu ms after it, 0 = none; claim bound %llu ms%s): claim %s->bridge %s, record now %s - %s",
+            (ULONG)nb[i].NotifId, nb[i].Seq, nb[i].AgeMs, nb[i].LeftMs, nb[i].BoundMs, nb[i].AtCap ? L" - the TTL's" : L"",
             ThVerdictName(nb[i].From), nb[i].Won ? L"WON by the agent" : L"LOST", ThVerdictName(nb[i].Held),
             TiVerdictSuppresses(nb[i].Held) ? L"the bridge forwards it to dom0" :
             nb[i].Held == TH_VERDICT_NONE ? L"the record left the ring: shown NOWHERE" : L"a banner shows it after all");
@@ -729,7 +751,7 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
         if (claimWant != TH_VERDICT_NONE)
         {
             claimSeq = in.MatchSeq;
-            claimHeld = ThIpcClaimSeq(g_ThIpc, in.MatchSeq, TH_VERDICT_PENDING, claimWant, &claimWon);
+            claimHeld = ThClaimSeq(in.MatchSeq, TH_VERDICT_PENDING, claimWant, &claimWon);
             if (claimHeld == TH_VERDICT_NONE) { in.MatchFound = 0; in.MatchSeq = 0; in.MatchNotifId = 0; }   // the record left the ring
             else in.MatchVerdict = claimHeld;
         }
@@ -790,7 +812,7 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
             {
                 BOOL won = FALSE;
                 const LONG want = in.BridgeUp ? TH_VERDICT_BRIDGE : TH_VERDICT_WINDOW;
-                const LONG held = ThIpcClaimSeq(g_ThIpc, sc->Seq, TH_VERDICT_PENDING, want, &won);
+                const LONG held = ThClaimSeq(sc->Seq, TH_VERDICT_PENDING, want, &won);
                 if (held != TH_VERDICT_NONE) sc->Verdict = held;
                 if (in.BridgeUp && endRep.Claims < TOAST_CARDS_MAX + 1)
                 {
@@ -1493,8 +1515,8 @@ void ToastHoldEvict(IN HWND window)
         sinceSameRead = e->QueuedLastSameRead ? GetTickCount64() - e->QueuedLastSameRead : 0;
         ZeroMemory(e, sizeof(*e));
         InterlockedDecrement(&g_ThEntryCount);
-        // The shell's banner window is free: a toast queued behind this banner gets its turn now - TH_BANNER_END_MS from
-        // here for its own banner to appear before the no-banner scan claims it (ThScanUnbanneredLocked).
+        // The shell's banner window is free: a toast queued behind this banner gets its turn now, and the no-banner scan
+        // claims it only after the shell's measured queue bounds (ThScanUnbanneredLocked).
         if (wasCard && !ThBannerBusyLocked())
         {
             g_ThBusyEnd = GetTickCount64();

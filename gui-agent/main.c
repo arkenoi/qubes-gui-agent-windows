@@ -5241,9 +5241,10 @@ static WCHAR  g_NotifAliveName[96], g_NotifReadyName[96];
 //                     decide whether a toast banner may be mapped at all; created with the other IPC objects, named with
 //                     the same nonce, R/W for the interactive user (everything it writes is untrusted - toastident.h);
 //   g_NotifVerdictEvt - auto-reset, set by the bridge after every record write; in the main loop's wait array.
-static HANDLE g_NotifHoldMap = NULL, g_NotifVerdictEvt = NULL;
+//   g_NotifClaimEvt   - auto-reset, set by the hold after every claim it wins for the bridge; in the bridge's wait.
+static HANDLE g_NotifHoldMap = NULL, g_NotifVerdictEvt = NULL, g_NotifClaimEvt = NULL;
 static void*  g_NotifHoldBase = NULL;
-static WCHAR  g_NotifHoldName[96], g_NotifVerdictName[96];
+static WCHAR  g_NotifHoldName[96], g_NotifVerdictName[96], g_NotifClaimName[96];
 // THE DISPLAY MODE, for the bridge (docs/ADR-toasts.md 10, non-seamless). The hold exists only in seamless mode: in
 // non-seamless/fullscreen mode the guest draws its banner inside the one desktop window the agent maps, nothing can
 // withhold it, and a toast forwarded to dom0 then shows twice. So the agent publishes the mode in the records section
@@ -5315,46 +5316,56 @@ static BOOL NotifIpcEnsure(void)
     // ToastHoldInit says so as an ERROR, because every bridged toast then shows twice - and the bridge is launched
     // without --hold/--verdict, which it tolerates (it just publishes nothing).
     {
-        PSECURITY_DESCRIPTOR sdS = NULL, sdV = NULL;
+        PSECURITY_DESCRIPTOR sdS = NULL, sdV = NULL, sdC = NULL;
         StringCchPrintf(g_NotifHoldName, RTL_NUMBER_OF(g_NotifHoldName), L"Global\\QubesToastBridge_%llx_hold", nonce);
         StringCchPrintf(g_NotifVerdictName, RTL_NUMBER_OF(g_NotifVerdictName), L"Global\\QubesToastBridge_%llx_verdict", nonce);
+        StringCchPrintf(g_NotifClaimName, RTL_NUMBER_OF(g_NotifClaimName), L"Global\\QubesToastBridge_%llx_claim", nonce);
         // section: SY full; the interactive user may query and map it for reading AND writing (0x7 =
         // SECTION_QUERY|SECTION_MAP_WRITE|SECTION_MAP_READ) - it is the writer. Event: wait and set, as the others.
         ConvertStringSecurityDescriptorToSecurityDescriptor(
             L"D:P(A;;GA;;;SY)(A;;0x7;;;IU)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &sdS, NULL);
         ConvertStringSecurityDescriptorToSecurityDescriptor(
             L"D:P(A;;GA;;;SY)(A;;0x100002;;;IU)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &sdV, NULL);
-        if (sdS && sdV)
+        // claim event: the interactive user may only wait on it (0x100000 = SYNCHRONIZE) - only this side sets it.
+        ConvertStringSecurityDescriptorToSecurityDescriptor(
+            L"D:P(A;;GA;;;SY)(A;;0x100000;;;IU)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &sdC, NULL);
+        if (sdS && sdV && sdC)
         {
-            SECURITY_ATTRIBUTES saS = { sizeof(saS), sdS, FALSE }, saV = { sizeof(saV), sdV, FALSE };
+            SECURITY_ATTRIBUTES saS = { sizeof(saS), sdS, FALSE }, saV = { sizeof(saV), sdV, FALSE }, saC = { sizeof(saC), sdC, FALSE };
             HANDLE map = CreateFileMapping(INVALID_HANDLE_VALUE, &saS, PAGE_READWRITE, 0, (DWORD)TH_IPC_BYTES, g_NotifHoldName);
             DWORD gleMap = GetLastError();
             if (map && gleMap == ERROR_ALREADY_EXISTS) { CloseHandle(map); map = NULL; }
             HANDLE ev = CreateEvent(&saV, FALSE, FALSE, g_NotifVerdictName);
             DWORD gleEv = GetLastError();
             if (ev && gleEv == ERROR_ALREADY_EXISTS) { CloseHandle(ev); ev = NULL; }
+            HANDLE cev = CreateEvent(&saC, FALSE, FALSE, g_NotifClaimName);
+            DWORD gleCev = GetLastError();
+            if (cev && gleCev == ERROR_ALREADY_EXISTS) { CloseHandle(cev); cev = NULL; }
             void* base = map ? MapViewOfFile(map, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0) : NULL;
-            if (map && ev && base)
+            if (map && ev && cev && base)
             {
                 ThIpcInit((TH_IPC_HEADER*)base);   // zeroed, header published Magic-last
-                g_NotifHoldMap = map; g_NotifHoldBase = base; g_NotifVerdictEvt = ev;
+                g_NotifHoldMap = map; g_NotifHoldBase = base; g_NotifVerdictEvt = ev; g_NotifClaimEvt = cev;
                 NotifHoldPublishMode();
                 NotifHoldPublishGoingDown();
-                ToastHoldAttachIpc((TH_IPC_HEADER*)base, ev);
-                LogInfo("QGANOTIFIPC toast-hold records section created (%lu bytes, %u records) + verdict event",
+                ToastHoldAttachIpc((TH_IPC_HEADER*)base, ev, cev);
+                LogInfo("QGANOTIFIPC toast-hold records section created (%lu bytes, %u records) + verdict and claim events",
                     (ULONG)TH_IPC_BYTES, (unsigned)TH_IPC_RECORDS);
             }
             else
             {
-                LogError("QGANOTIFIPC toast-hold section/event NOT created (map=%d gle=%lu, event=%d gle=%lu, view=%d) - "
-                    L"the toast hold is INERT this run: a bridged toast shows twice", map != NULL, gleMap, ev != NULL, gleEv, base != NULL);
+                LogError("QGANOTIFIPC toast-hold section/event NOT created (map=%d gle=%lu, event=%d gle=%lu, claim event=%d gle=%lu, "
+                    L"view=%d) - the toast hold is INERT this run: a bridged toast shows twice", map != NULL, gleMap, ev != NULL, gleEv,
+                    cev != NULL, gleCev, base != NULL);
                 if (base) UnmapViewOfFile(base);
                 if (map) CloseHandle(map);
                 if (ev) CloseHandle(ev);
+                if (cev) CloseHandle(cev);
             }
         }
         if (sdS) LocalFree(sdS);
         if (sdV) LocalFree(sdV);
+        if (sdC) LocalFree(sdC);
     }
     return TRUE;
 }
