@@ -7796,9 +7796,9 @@ static HWND TakeSearchCloseArm(OUT ULONGLONG* ageMs)
     return search;
 }
 
-// That Start stays unmapped while it closes, for the deferred map's ceiling from the second toggle. Only an entry deferred at
-// or after that toggle is held, so the deferred map's own ceiling wake, counted from that deferral, falls after the hold: a
-// Start still shown then is mapped and the failure logged, never left on the guest unseen. Any other entry of that window
+// That Start stays unmapped while it closes: for the deferred map's ceiling from the second toggle, and never past the ceiling
+// of its own deferral, where the deferred map's ceiling wake falls - a Start still shown then is mapped and the failure
+// logged, never left on the guest unseen. An entry deferred more than a ceiling after that toggle is a later opening, and
 // drops the mark.
 static BOOL StartCloseWithheld(IN const WINDOW_DATA* entry)
 {
@@ -7807,14 +7807,13 @@ static BOOL StartCloseWithheld(IN const WINDOW_DATA* entry)
     AcquireSRWLockExclusive(&g_SearchCloseLock);
     if (g_StartCloseWithheld == entry->Handle)
     {
-        const ULONGLONG at = g_StartCloseWithheldAt;
-        const BOOL deferredAfter = entry->MapDeferSince >= at;
-        since = GetTickCount64() - at;
-        held = deferredAfter && since <= CROP_BEFORE_SHOW_TIMEOUT_MS;
+        const ULONGLONG now = GetTickCount64(), at = g_StartCloseWithheldAt;
+        since = now - at;
+        held = since <= CROP_BEFORE_SHOW_TIMEOUT_MS && now - entry->MapDeferSince <= CROP_BEFORE_SHOW_TIMEOUT_MS;
         if (!held)
         {
             g_StartCloseWithheld = NULL;
-            stillShown = deferredAfter && entry->MapDeferSince - at <= CROP_BEFORE_SHOW_TIMEOUT_MS;
+            stillShown = entry->MapDeferSince <= at + CROP_BEFORE_SHOW_TIMEOUT_MS;
         }
     }
     ReleaseSRWLockExclusive(&g_SearchCloseLock);
