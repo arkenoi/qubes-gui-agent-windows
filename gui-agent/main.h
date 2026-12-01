@@ -70,10 +70,12 @@ BOOL StartOrSearchHoldsForeground(OUT DWORD* fgPid);
  * say which condition refused it. */
 BOOL PostStartToggle(OUT BOOL* startHolds, OUT BOOL* replacement, OUT HWND* tray);
 
-/* dom0's close on the search view Start turns into posts that toggle, which turns the view back into Start, and sets this to
- * the search window. The card measurement calls SearchCloseStartMeasured when a Start card resolves: while this is set, that
- * Start is the one the toggle brought back, and a second toggle closes both. */
-extern PVOID volatile g_SearchCloseArmed;
+/* dom0's close on the search view Start turns into posts that toggle, which turns the view back into Start, and arms the close
+ * for the search window: FALSE while a close armed within the deferred map's ceiling is under way. DisarmSearchClose undoes an
+ * arm whose toggle was not posted. The card measurement calls SearchCloseStartMeasured when a Start card resolves: within the
+ * ceiling of the arm, that Start is the one the toggle brought back, and a second toggle closes both. */
+BOOL ArmSearchClose(IN HWND search);
+void DisarmSearchClose(IN HWND search);
 void SearchCloseStartMeasured(IN HWND start);
 extern volatile BOOL g_OnSecureDesktop;
 // Window currently being dragged with a held mouse button (input path); NULL when none.

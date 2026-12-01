@@ -1651,7 +1651,7 @@ static DWORD HandleClose(IN HWND window)
     // third toggle would open Start again.
     if (kind == ShellSurfaceSearch)
     {
-        if (InterlockedCompareExchangePointer(&g_SearchCloseArmed, (PVOID)window, NULL) != NULL)
+        if (!ArmSearchClose(window))
         {
             LogInfo("QGASTARTCLOSE 0x%x: dom0 closed the search window again - its close is under way", window);
             return ERROR_SUCCESS;
@@ -1661,7 +1661,7 @@ static DWORD HandleClose(IN HWND window)
                 "follows when the Start it brings back has its card measured", window);
         else
         {
-            (void)InterlockedCompareExchangePointer(&g_SearchCloseArmed, NULL, (PVOID)window);
+            DisarmSearchClose(window);
             LogWarning("QGASTARTCLOSE 0x%x: dom0 closed the search window, but its toggle was not posted (Start holds the "
                 "foreground %d, replacement %d, taskbar 0x%x) - it stays open", window, startHolds, replacement, tray);
         }

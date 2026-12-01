@@ -7755,27 +7755,73 @@ static BOOL SearchViewCoveredByStart(IN OUT WINDOW_DATA* entry)
     return TRUE;
 }
 
-PVOID volatile g_SearchCloseArmed = NULL;
-// The Start window a search close's second toggle is closing, and when that toggle was posted.
-static PVOID volatile g_StartCloseWithheld = NULL;
-static volatile LONG64 g_StartCloseWithheldAt = 0;
+// A search close in flight: the search window dom0 closed and when its first toggle went out, then the Start window its
+// second toggle is closing and when that toggle went out. The lock is a leaf: nothing is called while it is held.
+static SRWLOCK g_SearchCloseLock = SRWLOCK_INIT;
+static HWND g_SearchCloseArmed = NULL;
+static ULONGLONG g_SearchCloseArmedAt = 0;
+static HWND g_StartCloseWithheld = NULL;
+static ULONGLONG g_StartCloseWithheldAt = 0;
 
-// That Start stays unmapped while it closes, bounded by the deferred map's ceiling from the second toggle: still shown after
-// it, it is mapped and the failure logged, so a Start that did not close is never left on the guest unseen. An entry held
-// after the bound is a later opening of the same window, and the mark is dropped for it.
+BOOL ArmSearchClose(IN HWND search)
+{
+    AcquireSRWLockExclusive(&g_SearchCloseLock);
+    const ULONGLONG now = GetTickCount64();
+    const BOOL underWay = g_SearchCloseArmed && now - g_SearchCloseArmedAt <= CROP_BEFORE_SHOW_TIMEOUT_MS;
+    if (!underWay)
+    {
+        g_SearchCloseArmed = search;
+        g_SearchCloseArmedAt = now;
+    }
+    ReleaseSRWLockExclusive(&g_SearchCloseLock);
+    return !underWay;
+}
+
+void DisarmSearchClose(IN HWND search)
+{
+    AcquireSRWLockExclusive(&g_SearchCloseLock);
+    if (g_SearchCloseArmed == search)
+        g_SearchCloseArmed = NULL;
+    ReleaseSRWLockExclusive(&g_SearchCloseLock);
+}
+
+// Takes the search close in flight, if any, with the time since its first toggle.
+static HWND TakeSearchCloseArm(OUT ULONGLONG* ageMs)
+{
+    AcquireSRWLockExclusive(&g_SearchCloseLock);
+    const HWND search = g_SearchCloseArmed;
+    *ageMs = GetTickCount64() - g_SearchCloseArmedAt;
+    g_SearchCloseArmed = NULL;
+    ReleaseSRWLockExclusive(&g_SearchCloseLock);
+    return search;
+}
+
+// That Start stays unmapped while it closes, for the deferred map's ceiling from the second toggle. Only an entry deferred at
+// or after that toggle is held, so the deferred map's own ceiling wake, counted from that deferral, falls after the hold: a
+// Start still shown then is mapped and the failure logged, never left on the guest unseen. Any other entry of that window
+// drops the mark.
 static BOOL StartCloseWithheld(IN const WINDOW_DATA* entry)
 {
-    if (InterlockedCompareExchangePointer(&g_StartCloseWithheld, NULL, NULL) != (PVOID)entry->Handle)
-        return FALSE;
-    const ULONGLONG at = (ULONGLONG)InterlockedCompareExchange64(&g_StartCloseWithheldAt, 0, 0);
-    const ULONGLONG now = GetTickCount64();
-    if (now - at <= CROP_BEFORE_SHOW_TIMEOUT_MS)
-        return TRUE;
-    (void)InterlockedCompareExchangePointer(&g_StartCloseWithheld, NULL, (PVOID)entry->Handle);
-    if (entry->MapDeferSince <= at + CROP_BEFORE_SHOW_TIMEOUT_MS)
+    BOOL held = FALSE, stillShown = FALSE;
+    ULONGLONG since = 0;
+    AcquireSRWLockExclusive(&g_SearchCloseLock);
+    if (g_StartCloseWithheld == entry->Handle)
+    {
+        const ULONGLONG at = g_StartCloseWithheldAt;
+        const BOOL deferredAfter = entry->MapDeferSince >= at;
+        since = GetTickCount64() - at;
+        held = deferredAfter && since <= CROP_BEFORE_SHOW_TIMEOUT_MS;
+        if (!held)
+        {
+            g_StartCloseWithheld = NULL;
+            stillShown = deferredAfter && entry->MapDeferSince - at <= CROP_BEFORE_SHOW_TIMEOUT_MS;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_SearchCloseLock);
+    if (stillShown)
         LogError("QGASTARTCLOSE Start 0x%x is still shown %llu ms after the second toggle - mapped",
-            (DWORD)(ULONG_PTR)entry->Handle, (ULONGLONG)(now - at));
-    return FALSE;
+            (DWORD)(ULONG_PTR)entry->Handle, since);
+    return held;
 }
 
 // Guest-native window shadows off in seamless, and in fullscreen put back to the user's own setting, which the helper
@@ -10395,22 +10441,36 @@ BOOL PostStartToggle(OUT BOOL* startHolds, OUT BOOL* replacement, OUT HWND* tray
 
 // The second toggle goes out when the returning Start's card resolves, the event that admits it: 300-450 ms after the first
 // toggle on Windows 11 and 100-190 ms on Windows 10, where a second toggle closes both cleanly. Its uncloak comes within
-// 35 ms, where a second toggle can leave the foreground on the search host's hidden window, so it is not the trigger.
+// 35 ms, where a second toggle can leave the foreground on the search host's hidden window, so it is not the trigger. A card
+// past the deferred map's ceiling from the first toggle is not that Start's: no toggle follows, so an arm whose Start never
+// came back cannot close a later one.
 void SearchCloseStartMeasured(IN HWND start)
 {
-    const HWND search = (HWND)InterlockedExchangePointer(&g_SearchCloseArmed, NULL);
+    ULONGLONG age = 0;
+    const HWND search = TakeSearchCloseArm(&age);
     if (!search)
         return;
-    InterlockedExchange64(&g_StartCloseWithheldAt, (LONG64)GetTickCount64());
-    (void)InterlockedExchangePointer(&g_StartCloseWithheld, (PVOID)start);
+    if (age > CROP_BEFORE_SHOW_TIMEOUT_MS)
+    {
+        LogWarning("QGASTARTCLOSE 0x%x: Start 0x%x had its card measured %llu ms after the toggle, past the deferred map's "
+            "ceiling - no second toggle, Start is shown", search, start, age);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_SearchCloseLock);
+    g_StartCloseWithheld = start;
+    g_StartCloseWithheldAt = GetTickCount64();
+    ReleaseSRWLockExclusive(&g_SearchCloseLock);
     BOOL startHolds = FALSE, replacement = FALSE;
     HWND tray = NULL;
     if (PostStartToggle(&startHolds, &replacement, &tray))
-        LogInfo("QGASTARTCLOSE 0x%x: Start 0x%x is back with its card measured - the second toggle was posted, Start stays "
-            "unmapped while it closes", search, start);
+        LogInfo("QGASTARTCLOSE 0x%x: Start 0x%x is back with its card measured %llu ms after the toggle - the second toggle "
+            "was posted, Start stays unmapped while it closes", search, start, age);
     else
     {
-        (void)InterlockedExchangePointer(&g_StartCloseWithheld, NULL);
+        AcquireSRWLockExclusive(&g_SearchCloseLock);
+        if (g_StartCloseWithheld == start)
+            g_StartCloseWithheld = NULL;
+        ReleaseSRWLockExclusive(&g_SearchCloseLock);
         LogWarning("QGASTARTCLOSE 0x%x: Start 0x%x is back, but the second toggle was not posted (Start holds the foreground "
             "%d, replacement %d, taskbar 0x%x) - Start is shown", search, start, startHolds, replacement, tray);
     }
@@ -12304,10 +12364,11 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
                 {
                     // A Start mapped before its card resolved ends a pending search close: no second toggle follows,
                     // and it is shown.
-                    const HWND search = (HWND)InterlockedExchangePointer(&g_SearchCloseArmed, NULL);
+                    ULONGLONG age = 0;
+                    const HWND search = TakeSearchCloseArm(&age);
                     if (search)
-                        LogWarning("QGASTARTCLOSE 0x%x: Start 0x%x was mapped before its card was measured - no second "
-                            "toggle, Start is shown", search, windowData->Handle);
+                        LogWarning("QGASTARTCLOSE 0x%x: Start 0x%x was mapped %llu ms after the toggle, before its card was "
+                            "measured - no second toggle, Start is shown", search, windowData->Handle, age);
                     CoverSearchViewsForStart(windowData);
                 }
                 // QGAHELDMAP: the hold every DEFERRED window actually paid, and WHY it ended.
