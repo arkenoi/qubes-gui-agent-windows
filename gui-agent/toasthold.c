@@ -201,10 +201,17 @@ static void ThRememberEndedLocked(IN const TOAST_IDENT* ident, IN ULONGLONG now,
 }
 
 // One claim of a ring record by this side (the ring's interlocked ops need no lock). A claim won for the bridge wakes it:
-// its next listing forwards the toast, and nothing else would make it list.
+// its next listing forwards the toast, and nothing else would make it list. A record the bridge wrote off to its banner
+// (its NoClaimSeq, stored before it turned `window`) is never claimed for the bridge: such a claim that won is undone at
+// once.
 static LONG ThClaimSeq(IN LONG seq, IN LONG from, IN LONG to, OUT BOOL* won)
 {
-    const LONG held = ThIpcClaimSeq(g_ThIpc, seq, from, to, won);
+    LONG held = ThIpcClaimSeq(g_ThIpc, seq, from, to, won);
+    if (*won && to == TH_VERDICT_BRIDGE && ThIpcNoClaimSeq(g_ThIpc, seq))
+    {
+        held = ThIpcClaimSeq(g_ThIpc, seq, to, from, NULL);
+        *won = FALSE;
+    }
     if (*won && to == TH_VERDICT_BRIDGE && g_ThClaimEvt) SetEvent(g_ThClaimEvt);
     return held;
 }
@@ -554,7 +561,8 @@ static int ThScanUnbanneredLocked(IN ULONGLONG now, OUT TH_NOBANNER* out, IN int
         const TH_IPC_RECORD* r = &recs[i];
         const LONG from = r->Verdict;
         if (from != TH_VERDICT_PENDING && !(from == TH_VERDICT_WINDOW && r->AgentShownSeq != r->Seq)) continue;
-        if (r->Flags & TH_REC_FLAG_GONE) continue;   // its toast left the listing (dismissed, cleared): nothing to forward
+        // its toast left the listing (dismissed, cleared), or the bridge wrote it off to its banner: nothing to claim
+        if ((r->Flags & TH_REC_FLAG_GONE) || r->NoClaimSeq == r->Seq) continue;
         const ULONGLONG arrival = r->ArrivalTick > now ? now : r->ArrivalTick;   // a future tick never defers it
         if (arrival < g_ThScanFloor || now - arrival >= TH_RECORD_TTL_MS) continue;
         if (ThSeqHeldLocked(r->Seq)) continue;

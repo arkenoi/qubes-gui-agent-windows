@@ -464,7 +464,10 @@ typedef struct _TH_IPC_RECORD
     TOAST_IDENT Ident;
     volatile LONG AgentShownSeq; /* AGENT-written, bridge-read: the sequence of the record the agent mapped a banner for
                                     (== Seq: shown; anything else: not) - a sequence, never a flag, see the header */
-    LONG Reserved;
+    volatile LONG NoClaimSeq;    /* BRIDGE-written, agent-read: the sequence of a record the bridge wrote off to its banner
+                                    (its forward given up, or a failed dom0 click; == Seq: no claim moves it to `bridge`,
+                                    the banner is its only way). Stored BEFORE the record turns `window` (ThIpcMarkNoClaim).
+                                    A sequence, never a flag: the click thread's store races the listing's reuse of the slot */
 } TH_IPC_RECORD;              /* 80 bytes */
 
 typedef struct _TH_IPC_HEADER
@@ -530,7 +533,7 @@ TI_INLINE LONG ThIpcPublish(TH_IPC_HEADER* h, UINT32 notifId, UINT32 flags, UINT
     r->AumidHash = aumidHash;
     r->Ident = *ident;
     TI_STORE32(&r->AgentShownSeq, 0);   /* hygiene only: a stale mark could never equal the new sequence anyway */
-    r->Reserved = 0;
+    TI_STORE32(&r->NoClaimSeq, 0);      /* the same */
     TI_STORE32(&r->Verdict, ThVerdictWord(seq, verdict));
     TI_BARRIER();
     TI_STORE32(&r->Seq, seq);
@@ -549,6 +552,27 @@ TI_INLINE BOOL ThIpcMarkGone(TH_IPC_HEADER* h, int index, LONG seq)
     return TI_LOAD32(&r->Seq) == seq;
 }
 
+/* BRIDGE ONLY, any thread: the newest record of notification `notifId` is written off to its banner - its own sequence
+ * goes into NoClaimSeq. Called BEFORE the record turns `window`, so an agent claim that wins window -> bridge afterwards
+ * reads it and undoes itself (ThIpcNoClaimSeq). A store landing on a slot the listing republished meanwhile names the
+ * old sequence and reads as nothing. FALSE when no record holds that id. */
+TI_INLINE BOOL ThIpcMarkNoClaim(TH_IPC_HEADER* h, UINT32 notifId)
+{
+    int i, best = -1;
+    LONG bestSeq = 0;
+    TH_IPC_RECORD* recs;
+    if (!h) return FALSE;
+    recs = ThIpcRecords(h);
+    for (i = 0; i < TH_IPC_RECORDS; i++)
+    {
+        LONG s = TI_LOAD32(&recs[i].Seq);
+        if (s != 0 && recs[i].NotifId == notifId && (best < 0 || s > bestSeq)) { best = i; bestSeq = s; }
+    }
+    if (best < 0) return FALSE;
+    TI_STORE32(&recs[best].NoClaimSeq, bestSeq);
+    return TRUE;
+}
+
 /* The slot holding sequence `seq`, or -1 (the record was overwritten by the ring turning, or never existed). */
 TI_INLINE int ThIpcFindSeq(const TH_IPC_HEADER* h, LONG seq)
 {
@@ -557,6 +581,13 @@ TI_INLINE int ThIpcFindSeq(const TH_IPC_HEADER* h, LONG seq)
     for (i = 0; i < TH_IPC_RECORDS; i++)
         if (TI_LOAD32(&ThIpcRecordsC(h)[i].Seq) == seq) return i;
     return -1;
+}
+
+/* TRUE when the bridge wrote the record with sequence `seq` off to its banner (its NoClaimSeq names that sequence). */
+TI_INLINE BOOL ThIpcNoClaimSeq(const TH_IPC_HEADER* h, LONG seq)
+{
+    const int i = ThIpcFindSeq(h, seq);
+    return i >= 0 && TI_LOAD32(&ThIpcRecordsC(h)[i].NoClaimSeq) == seq;
 }
 
 /* THE CLAIM (ADR-toasts 13, "Claim, no timer"): ONE compare-exchange on the record with sequence `seq`, from -> to.
@@ -668,8 +699,8 @@ TI_INLINE BOOL ThIpcRead(const TH_IPC_HEADER* h, int index, TH_IPC_RECORD* out)
     out->AumidHash = r->AumidHash;
     out->Ident = r->Ident;
     out->AgentShownSeq = TI_LOAD32(&r->AgentShownSeq);
-    out->Reserved = 0;
     v = ThVerdictOf(TI_LOAD32(&r->Verdict), s1);   /* a word of another sequence reads NONE, then window below */
+    out->NoClaimSeq = TI_LOAD32(&r->NoClaimSeq);   /* after the verdict: a write-off stores it before turning window */
     TI_BARRIER();
     s2 = TI_LOAD32(&r->Seq);
     if (s1 != s2) return FALSE;
