@@ -64,6 +64,17 @@ BOOL StartReplacementPresent(void);
 
 /* TRUE when a Start or Search host holds the foreground; *fgPid is the foreground window's process (0 if none). */
 BOOL StartOrSearchHoldsForeground(OUT DWORD* fgPid);
+
+/* Posts the taskbar's Start command (SC_TASKLIST to Shell_TrayWnd), which toggles Start, only while a Start or Search host
+ * holds the foreground and no Start replacement is known present (it may own that command). TRUE when posted; the outputs
+ * say which condition refused it. */
+BOOL PostStartToggle(OUT BOOL* startHolds, OUT BOOL* replacement, OUT HWND* tray);
+
+/* dom0's close on the search view Start turns into posts that toggle, which turns the view back into Start, and sets this to
+ * the search window. The card measurement calls SearchCloseStartMeasured when a Start card resolves: while this is set, that
+ * Start is the one the toggle brought back, and a second toggle closes both. */
+extern PVOID volatile g_SearchCloseArmed;
+void SearchCloseStartMeasured(IN HWND start);
 extern volatile BOOL g_OnSecureDesktop;
 // Window currently being dragged with a held mouse button (input path); NULL when none.
 // Suppresses per-window PrintWindow recapture for that window - see its definition.

@@ -988,6 +988,7 @@ static void TcApplyResult(IN const TC_QUERY_REQ* req, IN const RECT* insets)
 {
     BOOL resolvedNonZero = FALSE;
     BOOL attemptDone = FALSE;   // an attempt was processed on THIS call (drives the defer poke)
+    BOOL startResolved = FALSE; // a Start card resolved, found or given up, on THIS call
 
     EnterCriticalSection(&g_TcLock);
 
@@ -1016,6 +1017,7 @@ static void TcApplyResult(IN const TC_QUERY_REQ* req, IN const RECT* insets)
             LogInfo("0x%x: no card measured for %ux%u after %u attempts, staying uncropped",
                 req->Window, req->RawWidth, req->RawHeight, slot->Attempts);
         }
+        startResolved = slot->Resolved && req->Rule == TcRuleStart;
 
         if (resolvedNonZero)
         {
@@ -1071,6 +1073,9 @@ static void TcApplyResult(IN const TC_QUERY_REQ* req, IN const RECT* insets)
     // Measured on Windows 10 (row 29 p56, win10-p46): Start rejected "with no card" at 144428.348, card measured at
     // 144428.515, accepted at the next resync, 144430.482 - two seconds in which Start was on screen but untracked, so
     // its pixels were copied into the window beneath it.
+    // A pending search close waits on exactly this Start card, so it is told before the pass that admits Start runs.
+    if (startResolved)
+        SearchCloseStartMeasured(req->Window);
     if (attemptDone)
         PokeWindowTrackingFor(req->Window);
 }

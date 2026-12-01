@@ -1627,22 +1627,18 @@ static DWORD HandleClose(IN HWND window)
 {
     LogDebug("0x%x", window);
 
-    // START AND ITS SEARCH VIEW IGNORE SC_CLOSE, and an open Start keeps the foreground from us. The taskbar's own
-    // Start command (SC_TASKLIST to Shell_TrayWnd) toggles Start: it closes an open Start, and it OPENS Start when
-    // Start is closed or when the search view is shown alone. An open Start holds the foreground in its own host or in
-    // SearchHost. So the command is posted only for a Start window while one of those hosts holds the foreground, and
-    // never while a third-party Start replacement is known present (it may own that command). No keystroke - nothing
-    // injects input to close Start.
+    // START AND ITS SEARCH VIEW IGNORE SC_CLOSE, and an open Start or search view keeps the foreground from us, so
+    // activation cannot be handed away from either. The taskbar's own Start command (PostStartToggle) toggles Start: it
+    // closes an open Start, and it turns the search view back into Start. No keystroke - nothing injects input to close
+    // Start.
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
     const SHELL_SURFACE_KIND kind = pid ? ShellHostKindOfProcess(pid) : ShellSurfaceNone;
+    BOOL startHolds = FALSE, replacement = FALSE;
+    HWND tray = NULL;
     if (kind == ShellSurfaceStart)
     {
-        DWORD fgPid = 0;
-        const BOOL startHolds = StartOrSearchHoldsForeground(&fgPid);
-        const BOOL replacement = StartReplacementKnown() && StartReplacementPresent();
-        const HWND tray = FindWindow(L"Shell_TrayWnd", NULL);
-        if (startHolds && !replacement && tray && PostMessage(tray, WM_SYSCOMMAND, SC_TASKLIST, 0))
+        if (PostStartToggle(&startHolds, &replacement, &tray))
             LogInfo("QGASTARTCLOSE 0x%x: dom0 closed the Start window - the taskbar's Start toggle was posted", window);
         else
             LogWarning("QGASTARTCLOSE 0x%x: dom0 closed the Start window, but its toggle was not posted (Start holds the "
@@ -1650,18 +1646,25 @@ static DWORD HandleClose(IN HWND window)
         return ERROR_SUCCESS;
     }
 
-    // The search view shown alone: the taskbar's command would open Start over it, so activation goes to the shell
-    // desktop instead - a light-dismiss surface closes when activation leaves it.
+    // The search view: the toggle turns it back into Start, and SearchCloseStartMeasured posts a second one when that
+    // Start's card resolves, closing both with that Start never mapped. A close while one is under way posts nothing - a
+    // third toggle would open Start again.
     if (kind == ShellSurfaceSearch)
     {
-        const HWND shell = GetShellWindow();
-        FOREGROUND_HOW how = FOREGROUND_REFUSED;
-        if (shell && ApplyForeground(shell, &how))
-            LogInfo("QGASTARTCLOSE 0x%x: dom0 closed the search window - activation returned to the shell desktop 0x%x",
-                window, shell);
+        if (InterlockedCompareExchangePointer(&g_SearchCloseArmed, (PVOID)window, NULL) != NULL)
+        {
+            LogInfo("QGASTARTCLOSE 0x%x: dom0 closed the search window again - its close is under way", window);
+            return ERROR_SUCCESS;
+        }
+        if (PostStartToggle(&startHolds, &replacement, &tray))
+            LogInfo("QGASTARTCLOSE 0x%x: dom0 closed the search window - the taskbar's Start toggle was posted; the second "
+                "follows when the Start it brings back has its card measured", window);
         else
-            LogWarning("QGASTARTCLOSE 0x%x: dom0 closed the search window, but activation to the shell desktop 0x%x was "
-                "refused - it stays open", window, shell);
+        {
+            (void)InterlockedCompareExchangePointer(&g_SearchCloseArmed, NULL, (PVOID)window);
+            LogWarning("QGASTARTCLOSE 0x%x: dom0 closed the search window, but its toggle was not posted (Start holds the "
+                "foreground %d, replacement %d, taskbar 0x%x) - it stays open", window, startHolds, replacement, tray);
+        }
         return ERROR_SUCCESS;
     }
 

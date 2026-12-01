@@ -7755,6 +7755,29 @@ static BOOL SearchViewCoveredByStart(IN OUT WINDOW_DATA* entry)
     return TRUE;
 }
 
+PVOID volatile g_SearchCloseArmed = NULL;
+// The Start window a search close's second toggle is closing, and when that toggle was posted.
+static PVOID volatile g_StartCloseWithheld = NULL;
+static volatile LONG64 g_StartCloseWithheldAt = 0;
+
+// That Start stays unmapped while it closes, bounded by the deferred map's ceiling from the second toggle: still shown after
+// it, it is mapped and the failure logged, so a Start that did not close is never left on the guest unseen. An entry held
+// after the bound is a later opening of the same window, and the mark is dropped for it.
+static BOOL StartCloseWithheld(IN const WINDOW_DATA* entry)
+{
+    if (InterlockedCompareExchangePointer(&g_StartCloseWithheld, NULL, NULL) != (PVOID)entry->Handle)
+        return FALSE;
+    const ULONGLONG at = (ULONGLONG)InterlockedCompareExchange64(&g_StartCloseWithheldAt, 0, 0);
+    const ULONGLONG now = GetTickCount64();
+    if (now - at <= CROP_BEFORE_SHOW_TIMEOUT_MS)
+        return TRUE;
+    (void)InterlockedCompareExchangePointer(&g_StartCloseWithheld, NULL, (PVOID)entry->Handle);
+    if (entry->MapDeferSince <= at + CROP_BEFORE_SHOW_TIMEOUT_MS)
+        LogError("QGASTARTCLOSE Start 0x%x is still shown %llu ms after the second toggle - mapped",
+            (DWORD)(ULONG_PTR)entry->Handle, (ULONGLONG)(now - at));
+    return FALSE;
+}
+
 // Guest-native window shadows off in seamless, and in fullscreen put back to the user's own setting, which the helper
 // recorded at seamless entry (SetShadowsMain). The helper runs on the interactive user's session token.
 // TRUE once the helper actually ran. Uses the SESSION token (SpawnHelperInSession), which is
@@ -10361,6 +10384,38 @@ BOOL StartOrSearchHoldsForeground(OUT DWORD* fgPid)
     return k == ShellSurfaceStart || k == ShellSurfaceSearch;
 }
 
+BOOL PostStartToggle(OUT BOOL* startHolds, OUT BOOL* replacement, OUT HWND* tray)
+{
+    DWORD fgPid = 0;
+    *startHolds = StartOrSearchHoldsForeground(&fgPid);
+    *replacement = StartReplacementKnown() && StartReplacementPresent();
+    *tray = FindWindow(L"Shell_TrayWnd", NULL);
+    return *startHolds && !*replacement && *tray && PostMessage(*tray, WM_SYSCOMMAND, SC_TASKLIST, 0);
+}
+
+// The second toggle goes out when the returning Start's card resolves, the event that admits it: 300-450 ms after the first
+// toggle on Windows 11 and 100-190 ms on Windows 10, where a second toggle closes both cleanly. Its uncloak comes within
+// 35 ms, where a second toggle can leave the foreground on the search host's hidden window, so it is not the trigger.
+void SearchCloseStartMeasured(IN HWND start)
+{
+    const HWND search = (HWND)InterlockedExchangePointer(&g_SearchCloseArmed, NULL);
+    if (!search)
+        return;
+    InterlockedExchange64(&g_StartCloseWithheldAt, (LONG64)GetTickCount64());
+    (void)InterlockedExchangePointer(&g_StartCloseWithheld, (PVOID)start);
+    BOOL startHolds = FALSE, replacement = FALSE;
+    HWND tray = NULL;
+    if (PostStartToggle(&startHolds, &replacement, &tray))
+        LogInfo("QGASTARTCLOSE 0x%x: Start 0x%x is back with its card measured - the second toggle was posted, Start stays "
+            "unmapped while it closes", search, start);
+    else
+    {
+        (void)InterlockedExchangePointer(&g_StartCloseWithheld, NULL);
+        LogWarning("QGASTARTCLOSE 0x%x: Start 0x%x is back, but the second toggle was not posted (Start holds the foreground "
+            "%d, replacement %d, taskbar 0x%x) - Start is shown", search, start, startHolds, replacement, tray);
+    }
+}
+
 // Is the tracked surface still there? The re-arm path has no WINDOW_DATA, so the cloak check
 // GetWindowData folds into IsVisible is repeated here - a cloaked Start surface is styled visible
 // and drawn nowhere, which is exactly "the menu closed".
@@ -12017,8 +12072,11 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
     // never lost). CREATE and the per-window buffer are already in place; the cropped geometry has
     // been announced above via SendWindowConfigureIfChanged, so the map lands at the final rect.
     // A search view Start covers stays held - outside the release arm, timeout included, and outside the hold-drop
-    // arm at its end, which would leave it neither held nor mapped - until it paints again.
+    // arm at its end, which would leave it neither held nor mapped - until it paints again. A Start a search close's
+    // second toggle is closing stays held the same way, within its bound (StartCloseWithheld).
     if (windowData->MapDeferred && windowData->IsVisible && SearchViewCoveredByStart(windowData))
+        ;
+    else if (windowData->MapDeferred && windowData->IsVisible && StartCloseWithheld(windowData))
         ;
     else if (windowData->MapDeferred && windowData->IsVisible && !windowData->IsIconic &&
         !windowData->Synthesized)
@@ -12243,7 +12301,15 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
                 // (lead_ms=-1; the flash then shows up in QGASLICECONTENT).
                 PwNoteSliceFedMap(windowData);
                 if (ShellSurfaceKind(windowData) == ShellSurfaceStart)
+                {
+                    // A Start mapped before its card resolved ends a pending search close: no second toggle follows,
+                    // and it is shown.
+                    const HWND search = (HWND)InterlockedExchangePointer(&g_SearchCloseArmed, NULL);
+                    if (search)
+                        LogWarning("QGASTARTCLOSE 0x%x: Start 0x%x was mapped before its card was measured - no second "
+                            "toggle, Start is shown", search, windowData->Handle);
                     CoverSearchViewsForStart(windowData);
+                }
                 // QGAHELDMAP: the hold every DEFERRED window actually paid, and WHY it ended.
                 // PwNoteSliceFedMap above only fires for PwSliceFed windows, so a MENU - the most
                 // common deferred window there is - produced NO timing line at all and its latency
