@@ -6710,12 +6710,11 @@ static void BrokerDesiredCrop(IN const WINDOW_DATA* entry, OUT LONG* cropX, OUT 
 // first registration. Both sites now go through here so they cannot drift.
 static void BrokerWriteCardPos(IN const WINDOW_DATA* entry, IN OUT WGCBRK_SLOT* s)
 {
-    const SHELL_SURFACE_KIND kind = entry ? ShellSurfaceKind(entry) : ShellSurfaceNone;
-    if (kind != ShellSurfaceNone)
+    if (entry && ShellSurfaceKind(entry) != ShellSurfaceNone)
     {
         s->ReqCardX = (LONG)entry->X;
         s->ReqCardY = (LONG)entry->Y;
-        s->ReqCardValid = (kind == ShellSurfaceToast) ? WGCBRK_CARD_TOAST : 1;
+        s->ReqCardValid = 1;
     }
     else
     {
