@@ -423,6 +423,12 @@ typedef struct _WGCBRK_SLOT {
     volatile LONG     CropWinValid;
 } WGCBRK_SLOT;
 
+/* ReqCardValid's values: 0 = no card position; 1 = a card position, and a frame the card does not fit is cropped at
+ * ReqCropX/Y (right for Start, whose window rect is taller than its capture); WGCBRK_CARD_TOAST = a toast's card, and
+ * a frame it does not fit is not published - it predates the banner's size or place, and its inset crop lifts the
+ * wrong part of the capture (TOASTSTALEBROKERCROP). */
+#define WGCBRK_CARD_TOAST 2
+
 /* ABI 18: WGCBRK_HEADER.BrokerStage codes (bits 8+; the low 8 bits are the slot). */
 #define WGCBRK_STG_LOOP       0u   /* main loop, between the stages below */
 #define WGCBRK_STG_RECONCILE  1u   /* Reconcile, between its calls */
