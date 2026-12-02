@@ -1595,6 +1595,43 @@ BOOL ToastHoldNoteFrame(IN HWND window, IN BOOL newFrame, IN BOOL mapped)
     return held;
 }
 
+// A MAPPED STACK WITH NO RUN FOR ITS CARDS KEEPS ITS LAST FRAME AND ITS GEOMETRY (ADR-toasts 13, owner 2026-11-28 C). A read
+// the hold requested itself (an untitled card's re-read, a failed read's retry) lands with no frame gate armed, and with no
+// run ToastHoldCardInsets leaves the union of every card, a kept-out card included: dom0 would get that geometry and a
+// rebuilt buffer. Gated as at a new frame (ToastHoldNoteFrame): the configure and rebuild are withheld (main.c
+// ToastGateHoldsGeometry) and the frames held until a read lays the cards out; past TH_HOLD_BOUND_MS ToastHoldDecide keeps
+// them, with the ERROR. Called with the tracked record: GetWindowData's record is a zeroed snapshot with no map state.
+BOOL ToastHoldGateNoRun(IN const WINDOW_DATA* tracked)
+{
+    if (!g_ThActive || !tracked || g_ThEntryCount == 0 || !tracked->CreateSent || tracked->MapDeferred) return FALSE;
+    BOOL opened = FALSE;
+    EnterCriticalSection(&g_ThLock);
+    TH_ENTRY* e = ThFindLocked(tracked->Handle);
+    if (e && !e->NotBanner && e->StackCount > 1 && !e->AppliedValid && e->AppliedMask != 0 && e->SwapGateSince == 0)
+    {
+        e->SwapGateSince = GetTickCount64();
+        e->SwapGateFrames = 0;
+        e->SwapGateReadPending = TRUE;   // before the request: it stands when the worker's queue refuses it
+        ThRequestReadLocked(e, e->SwapGateSince);
+        e->Due = ThMinTick(e->Due, e->SwapGateSince + TH_HOLD_BOUND_MS);
+        ThRecomputeDueLocked();
+        opened = TRUE;
+    }
+    LeaveCriticalSection(&g_ThLock);
+    if (opened)
+    {
+        const int claim = SendWindowFrameGate(tracked->Handle);
+        if (claim == SEND_GATE_NEW)
+            LogInfo("QGATOASTGATE hwnd=0x%x frames gated at a read that laid out no run of its cards: this mapped stack's "
+                "frames, configure and rebuild are held until a read lays them out (ERROR past %u ms)",
+                (DWORD)(ULONG_PTR)tracked->Handle, (unsigned)TH_HOLD_BOUND_MS);
+        else if (claim == SEND_GATE_REFUSED)
+            LogWarning("QGATOASTGATELATE hwnd=0x%x no frame-gate slot is free: its frames are still not copied, but its "
+                "configure and buffer rebuild are not withheld", (DWORD)(ULONG_PTR)tracked->Handle);
+    }
+    return opened;
+}
+
 // Collected by main.c's tracking pass, which owns WINDOW_DATA and the visible-region arithmetic. One
 // shot: the debt is cleared as it is taken, so a pass that reads it is the pass that pays it.
 BOOL ToastHoldTakeRepaintOwed(IN HWND window)

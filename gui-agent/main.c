@@ -11547,6 +11547,9 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
             win_perror2(status, "GetWindowData");
         goto end;
     }
+    // Before this pass's configure and rebuild: a mapped stack whose crop found no run of its cards keeps dom0's frame.
+    if (IsShellToastWindow(windowData))
+        (void)ToastHoldGateNoRun(windowData);
 
     // Synthesized windows produce NO protocol traffic. Refresh local geometry (the
     // frame loop paints them from it), keep the owner's capture mask in step, and

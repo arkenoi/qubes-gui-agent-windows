@@ -110,6 +110,11 @@ void ToastHoldEvict(IN HWND window);
 // FALSE = no override (one card, every card shown, no fresh read): the crop worker's union stands.
 BOOL ToastHoldCardInsets(IN const WINDOW_DATA* entry, OUT RECT* insets);
 
+// main.c UpdateWindowData, with the TRACKED record, after GetWindowData and before its configure and rebuild: a mapped
+// stack whose crop found no run of its cards while one is kept out claims the frame gate, so dom0 keeps its frame and
+// geometry until a read lays the cards out (ADR-toasts 13). TRUE = the gate was opened on this call.
+BOOL ToastHoldGateNoRun(IN const WINDOW_DATA* tracked);
+
 // TRUE when the hold already tracks this window (main.c applies its size rule only to a window it does not
 // track yet, so a banner that grows is never released by its own growth).
 BOOL ToastHoldTracks(IN HWND window);
