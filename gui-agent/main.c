@@ -11564,7 +11564,7 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
                 windowData->IsVisible = FALSE;
                 // a handle DWM already dropped fails IsWindowVisible too: say which one it was
                 LogInfo("0x%x %s (cloaked=0x%x): removed", windowData->Handle,
-                        IsWindow(windowData->Handle) ? "hidden at zero geometry" : "gone (no longer a window)", cloaked);
+                        IsWindow(windowData->Handle) ? L"hidden at zero geometry" : L"gone (no longer a window)", cloaked);
             }
         }
         else
