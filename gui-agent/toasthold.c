@@ -666,6 +666,7 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
     in.IdentKnown = e->IdentValid;
     in.Ident = e->IdentValid ? e->Ident.Combined : 0;
     in.NotBanner = e->NotBanner;
+    in.Persistent = e->IdentValid && e->BottomStacks;   // the entry's identity is the bottom card's
     if (e->IdentValid) identForLog = e->Ident;
     readStatus = e->ReadStatus;
     noCardReads = e->NoCardReads;

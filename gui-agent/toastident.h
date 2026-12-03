@@ -412,6 +412,11 @@ TI_INLINE int TiSelect(const TI_CANDIDATE* c, int n, const TOAST_IDENT* seen, TI
  * (ThIpcClaimSeq) and the bridge forwards the toast to dom0 - mapped this late, the banner would be dismissed by the shell
  * before anyone saw it (its life is ~6 s, p5 6.03 s over 1077 banners). */
 #define TH_BANNER_END_MS      4500
+/* A REMINDER'S END (ThCoreBannerDue): a reminder card (PriorityToastView*) stays on screen until the user acts - measured
+ * 37-63 s on 2026-12-03, every one ended by the harness - so its hold waits this long for the verdict before the claim.
+ * Bounded so a reminder whose verdict never comes still reaches dom0; sized for a machine 5x slower than the rig, whose
+ * listing + classification took up to ~3 s. */
+#define TH_REMINDER_END_MS    30000
 /* A record older than this can no longer be the toast of a banner appearing now (the shell's queue drains far faster).
  * BOTH sides stop at it: the agent stops matching and scanning a record, and the bridge stops waiting for the agent's word
  * on a window record nobody showed (ADR-toasts 13). */

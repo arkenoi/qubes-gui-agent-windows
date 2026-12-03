@@ -154,6 +154,8 @@ typedef struct _TH_INPUT         /* gathered by the glue for one pass */
     LONG      MatchVerdict;      /* TH_VERDICT_PENDING / BRIDGE / WINDOW / FORWARDED, as of this pass - after the
                                     glue's claim (ThCoreClaimWanted), so a lost claim reads the winner's verdict */
     int       NotBanner;         /* the glue found no toast card twice: not a banner */
+    int       Persistent;        /* the held card is a reminder (PriorityToastView*): the shell keeps it on screen until
+                                    the user acts, so its end is not TH_BANNER_END_MS (ThCoreBannerDue) */
 } TH_INPUT;
 
 typedef struct _TH_OUTPUT
@@ -345,6 +347,16 @@ TI_INLINE TH_DECISION ThCoreFailOpenDecision(void)
 
 TI_INLINE ULONGLONG ThMinTick(ULONGLONG a, ULONGLONG b) { return (a == 0) ? b : (b == 0) ? a : (a < b ? a : b); }
 
+/* THE BANNER'S END for this pass. A reminder card stays on screen until the user acts (measured 2026-12-03: S2's reminder
+ * banner up 37-63 s, ended by the harness), so "the banner nears its end" (ADR-toasts 13) is not 4.5 s after first sight
+ * for it: it waits for its verdict up to TH_REMINDER_END_MS. Without this a reminder whose verdict came later than 4.5 s
+ * (win11r-fix 47152680891 S2: listed 2 s after first sight, classified 1 s later) was claimed and forwarded with no
+ * buttons. 0 while no hold is armed. */
+TI_INLINE ULONGLONG ThCoreBannerDue(const TH_CORE* c, const TH_INPUT* in)
+{
+    return (c->Due != 0 && in->Persistent) ? c->HoldSince + TH_REMINDER_END_MS : c->Due;
+}
+
 /* The claim the GLUE must make on the matched record before this pass decides (the core is pure and cannot touch the
  * ring). `in->MatchVerdict` is the ring's own PENDING here. TH_VERDICT_WINDOW: the pass would map without a window verdict
  * (the bridge is down). TH_VERDICT_BRIDGE: the banner reached its end unshown (ADR-toasts 13) - held past
@@ -354,7 +366,7 @@ TI_INLINE LONG ThCoreClaimWanted(const TH_CORE* c, const TH_INPUT* in, ULONGLONG
     if (!in->MatchFound || in->MatchVerdict != TH_VERDICT_PENDING) return TH_VERDICT_NONE;
     if (!in->BridgeUp) return TH_VERDICT_WINDOW;
     if (c->Phase == ThPhaseDecided && c->Decision == ThDecSuppress && c->Ended && c->RecordSeq == 0) return TH_VERDICT_BRIDGE;
-    if (c->Phase == ThPhaseHolding && ThCoreBoundPassed(c->Due, now)) return TH_VERDICT_BRIDGE;
+    if (c->Phase == ThPhaseHolding && ThCoreBoundPassed(ThCoreBannerDue(c, in), now)) return TH_VERDICT_BRIDGE;
     return TH_VERDICT_NONE;
 }
 
@@ -405,7 +417,7 @@ TI_INLINE void ThCoreDecide(TH_CORE* c, const TH_INPUT* in, ULONGLONG now, TH_OU
             goto decided;
         }
 #endif
-        if (ThCoreBoundPassed(c->Due, now))
+        if (ThCoreBoundPassed(ThCoreBannerDue(c, in), now))
         {
             /* THE BANNER'S END WITH NOTHING TO CLAIM: never mapped (a banner is mapped only on a window record). */
             ThCoreDecideNow(c, ThDecSuppress, 0);
@@ -416,7 +428,7 @@ TI_INLINE void ThCoreDecide(TH_CORE* c, const TH_INPUT* in, ULONGLONG now, TH_OU
         }
         out->Decision = ThDecHold;
         out->Reason = ThReasonNoIdentity;
-        out->Due = ThMinTick(c->Due, now + TH_HOLD_RECHECK_MS);
+        out->Due = ThMinTick(ThCoreBannerDue(c, in), now + TH_HOLD_RECHECK_MS);
         return;
     }
 
@@ -482,7 +494,7 @@ TI_INLINE void ThCoreDecide(TH_CORE* c, const TH_INPUT* in, ULONGLONG now, TH_OU
          * past the end only when no claim could be made. */
         out->Decision = ThDecHold;
         out->Reason = ThReasonVerdictPending;
-        out->Due = ThCoreBoundPassed(c->Due, now) ? now + TH_HOLD_RECHECK_MS : c->Due;   /* the verdict event wakes us earlier */
+        out->Due = ThCoreBoundPassed(ThCoreBannerDue(c, in), now) ? now + TH_HOLD_RECHECK_MS : ThCoreBannerDue(c, in);   /* the verdict event wakes us earlier */
         return;
     }
 
@@ -496,7 +508,7 @@ TI_INLINE void ThCoreDecide(TH_CORE* c, const TH_INPUT* in, ULONGLONG now, TH_OU
         out->Reason = ThReasonBridgeDown;
         goto decided;
     }
-    if (ThCoreBoundPassed(c->Due, now))
+    if (ThCoreBoundPassed(ThCoreBannerDue(c, in), now))
     {
         /* THE BANNER'S END WITH NO RECORD: never mapped. The glue remembers its identity; the record listed later is
          * claimed for the bridge (adopted in `decided` below while this window lives). */
@@ -508,7 +520,7 @@ TI_INLINE void ThCoreDecide(TH_CORE* c, const TH_INPUT* in, ULONGLONG now, TH_OU
     }
     out->Decision = ThDecHold;
     out->Reason = ThReasonNoRecord;
-    out->Due = ThMinTick(c->Due, now + TH_HOLD_RECHECK_MS);   /* re-read + re-match on the tick; the bridge's event wakes us earlier */
+    out->Due = ThMinTick(ThCoreBannerDue(c, in), now + TH_HOLD_RECHECK_MS);   /* re-read + re-match on the tick; the bridge's event wakes us earlier */
     return;
 
 decided:
