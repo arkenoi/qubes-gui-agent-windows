@@ -238,6 +238,19 @@ static void EtwCtlSessionStop(void)
     ControlTraceW(0, ETWPROXY_SESSION_NAME, &tp.Props, EVENT_TRACE_CONTROL_STOP);
 }
 
+// FLUSH NOW (owner 2026-12-03: «if we can make the delay below 1s it would be ideal»). The session's FlushTimer=1
+// delivers a toast's events up to a second after they were written, and the bridge lists a new toast only on them:
+// win11r-open 12-03, banner CREATE -> dom0 ack 0.76-1.22 s, of which the bridge's own listing, verdict and send took
+// ~30 ms. A flush asked for when a banner appears delivers what is already buffered at once (ControlTrace
+// EVENT_TRACE_CONTROL_FLUSH, documented; a millisecond FlushTimer is not on the documented LogFileMode list). By name,
+// like the stop: no session -> the call fails, nothing else happens; the timer still delivers whatever this misses.
+void EtwProxyFlushNow(void)
+{
+    ETWPROXY_TRACE_PROPS tp;
+    EtwCtlInitProps(&tp);
+    ControlTraceW(0, ETWPROXY_SESSION_NAME, &tp.Props, EVENT_TRACE_CONTROL_FLUSH);
+}
+
 // Stop the session if this agent started one. Callers hold g_Lock.
 static void EtwProxySessionStopLocked(void)
 {

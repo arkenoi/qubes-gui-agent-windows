@@ -36,6 +36,10 @@ void EtwProxyInit(BOOL bridgeEnabled);
 // user CHANGE under a running proxy is said once at ERROR and not acted on (no relaunch).
 void EtwProxyPoke(void);
 
+// Flush the notification session now: a toast banner appeared, and its events should reach the bridge without the
+// flush timer's wait. Cheap, never blocks on our locks; a no-op when no session runs.
+void EtwProxyFlushNow(void);
+
 // Tear down: unregister the wait, TerminateJobObject (KILL_ON_JOB_CLOSE also covers agent
 // crash). Safe to call when never armed.
 void EtwProxyShutdown(void);

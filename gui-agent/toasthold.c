@@ -31,6 +31,7 @@
 #include "send.h"   // SendWindowFrameGate / Ungate: swap-edge gating holds frames in send.c
 #include "toasthold.h"
 #include "toastcrop.h"
+#include "etwproxy.h"   // EtwProxyFlushNow at a banner's hold start
 
 #include <log.h>
 #include <config.h>
@@ -1240,6 +1241,7 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
     switch (out.Event)
     {
     case ThEvHoldStart:
+        EtwProxyFlushNow();   // the bridge decides this banner on its toast's events: deliver them now (etwproxy.c)
         LogInfo("QGATOASTHOLD hwnd=0x%x state=hold reason=%s ident=%016llx s=%016llx t=%016llx m=%016llx bridgeUp=%d "
             L"(banner withheld from dom0 until its verdict)",
             hw, ThReasonName(out.Reason == ThReasonNone ? (in.MatchFound ? ThReasonVerdictPending : ThReasonNoRecord) : out.Reason),
