@@ -11542,7 +11542,24 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
         // before the fix above it never reached this line at all; it must not arrive as a flood
         // now that it does.
         if (WindowNotMeasurableThisPass(status))
+        {
             LogDebug("0x%x: not measurable this pass (0x%x)", windowData->Handle, status);
+            // HIDDEN AT ZERO GEOMETRY IS HIDDEN. GetWindowData fails on the rect BEFORE it reads visibility and the
+            // cloak, so a window that is both hidden and unmeasurable kept the IsVisible of its last measured pass and
+            // `end:` judged it still eligible: dom0 showed it for as long as the window lived. Win10's banner is that
+            // window - the shell cloaks it at zero height when the toast ends and keeps it for the next one. Measured
+            // 2026-12-03 on win10-ctl: 0x701f2 cloaked=2 h=0 from 17:18:12, no UNMAP or DESTROY, and the owner still saw
+            // the toast on screen minutes later. Hidden, it takes the visibility-change branch's path: `end:` refuses it.
+            DWORD cloaked = 0;
+            if (windowData->IsVisible &&
+                (!IsWindowVisible(windowData->Handle) ||
+                 (SUCCEEDED(DwmGetWindowAttribute(windowData->Handle, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+                  cloaked != 0)))
+            {
+                windowData->IsVisible = FALSE;
+                LogInfo("0x%x hidden at zero geometry (cloaked=0x%x): removed", windowData->Handle, cloaked);
+            }
+        }
         else
             win_perror2(status, "GetWindowData");
         goto end;
