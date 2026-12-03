@@ -11549,13 +11549,18 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
             // `end:` judged it still eligible: dom0 showed it for as long as the window lived. Win10's banner is that
             // window - the shell cloaks it at zero height when the toast ends and keeps it for the next one. Measured
             // 2026-12-03 on win10-ctl: 0x701f2 cloaked=2 h=0 from 17:18:12, no UNMAP or DESTROY, and the owner still saw
-            // the toast on screen minutes later. Hidden, it takes the visibility-change branch's path: `end:` refuses it.
+            // the toast on screen minutes later. Hidden - or with an empty window rect, which shows nothing either - it takes
+            // the visibility-change branch's path below, Start bookkeeping included: `end:` refuses it.
             DWORD cloaked = 0;
+            RECT wr;
             if (windowData->IsVisible &&
                 (!IsWindowVisible(windowData->Handle) ||
                  (SUCCEEDED(DwmGetWindowAttribute(windowData->Handle, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
-                  cloaked != 0)))
+                  cloaked != 0) ||
+                 (GetWindowRect(windowData->Handle, &wr) && (wr.right <= wr.left || wr.bottom <= wr.top))))
             {
+                if (ShellSurfaceKind(windowData) == ShellSurfaceStart)
+                    g_StartLeftAt = GetTickCount64();   // as the visibility-change branch: the search view's grace restarts
                 windowData->IsVisible = FALSE;
                 LogInfo("0x%x hidden at zero geometry (cloaked=0x%x): removed", windowData->Handle, cloaked);
             }
