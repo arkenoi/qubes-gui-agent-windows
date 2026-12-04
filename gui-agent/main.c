@@ -865,7 +865,7 @@ static HWND volatile g_StartRefusalSaid = NULL;
 // thread, read here by the dismissal on the tracking thread.
 HWND volatile g_Dom0FocusWindow = NULL;
 
-// FOCUS ON CLICK (PROTOTYPE) - main.h. One window at most: only one can hold dom0 keyboard focus.
+// FOCUS ON CLICK - main.h. One window at most: only one can hold dom0 keyboard focus.
 HWND volatile g_ToastFocusWindow = NULL;
 
 void ToastFocusOnClick(IN HWND window)
@@ -882,7 +882,7 @@ void ToastFocusOnClick(IN HWND window)
     if (!toast)
         return;
     HWND before = (HWND)InterlockedExchangePointer((PVOID volatile*)&g_ToastFocusWindow, window);
-    LogInfo("QGATOASTFOCUS 0x%x clicked: announced WM-managed so dom0 gives it keyboard focus (prototype; was 0x%x)", window, before);
+    LogInfo("QGATOASTFOCUS 0x%x clicked: announced WM-managed so dom0 gives it keyboard focus (was 0x%x)", window, before);
     if (before)
         PokeWindowTrackingFor(before);
     PokeWindowTrackingFor(window);
@@ -893,7 +893,7 @@ void ToastFocusRelease(IN HWND window, IN const WCHAR* why)
     if (!window ||
         InterlockedCompareExchangePointer((PVOID volatile*)&g_ToastFocusWindow, NULL, window) != window)
         return;
-    LogInfo("QGATOASTFOCUS 0x%x %s: back to override-redirect (prototype)", window, why);
+    LogInfo("QGATOASTFOCUS 0x%x %s: back to override-redirect", window, why);
     PokeWindowTrackingFor(window);
 }
 
@@ -2543,7 +2543,7 @@ ULONG GetWindowData(IN HWND window, IN OUT WINDOW_DATA** windowData)
         // composes. Silent: this is re-read on every pass.
         const BOOL collapsedSearchBox = kind == ShellSurfaceSearch && ShellSurfaceHostedBySearchApp(entry) &&
             SearchAppCollapsedToBox(entry->Handle);
-        // FOCUS ON CLICK (PROTOTYPE): the clicked toast is framed as if the policy were "all", with the same guards.
+        // FOCUS ON CLICK: the clicked toast is framed as if the policy were "all", with the same guards.
         const BOOL focusClicked = entry->Handle == g_ToastFocusWindow && kind == ShellSurfaceToast;
         if (!collapsedSearchBox && settled &&
             QgaShellFrameAllowed(focusClicked ? SHELL_MANAGED_ALL : g_ShellManaged, (int)kind,
