@@ -165,7 +165,7 @@ static BOOL g_ThKnobOff = FALSE;     // ToastHoldDisable=1
 static BOOL g_ThActive = FALSE;      // the decision, once, at init
 static TH_IPC_HEADER* g_ThIpc = NULL;
 static HANDLE g_ThEvt = NULL;
-static HANDLE g_ThClaimEvt = NULL;  // set after every claim this side wins for the bridge; the bridge's main loop waits on it
+static HANDLE g_ThClaimEvt = NULL;  // set after every claim this side wins for the bridge, and on a new shown mark; the bridge's main loop waits on it
 static volatile LONG g_ThBridgeUp = 0;
 // The ring's NextSeq when the bridge last DIED (0 = never): records at or below it belong to a dead instance, and a
 // `bridge`/`pending` it never confirmed reads as `window` (ThCoreDeadVerdict) - nobody will forward that toast.
@@ -996,15 +996,21 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
     // the banner had already gone and the bridge tells the user through a dom0 error notice instead. The mark
     // is the record's own sequence, so a store that races the bridge's reuse of the slot cannot be read as the
     // next toast's.
+    int newMark = 0;
     if (in.MatchFound && in.MatchVerdict == TH_VERDICT_WINDOW && out.Decision == ThDecShow &&
         e->Core.Phase == ThPhaseDecided && g_ThIpc)
-        ThIpcAgentMarkShown(g_ThIpc, in.MatchSeq);
+        newMark |= ThIpcAgentMarkShown(g_ThIpc, in.MatchSeq);
     // The same mark for a card stacked above the bottom one that this window shows (not kept out by the crop): the bridge
     // waits for it before it counts a `window` toast as shown (ADR-toasts 13), and the no-banner scan skips a marked record.
     if (out.Decision == ThDecShow && g_ThIpc && !e->NotBanner)
         for (int k = 0; k < e->StackCount - 1 && k < TOAST_CARDS_MAX; k++)
             if (e->Stack[k].Seq && !e->Stack[k].Excluded && e->Stack[k].Verdict == TH_VERDICT_WINDOW)
-                ThIpcAgentMarkShown(g_ThIpc, e->Stack[k].Seq);
+                newMark |= ThIpcAgentMarkShown(g_ThIpc, e->Stack[k].Seq);
+    // A new mark wakes the bridge (the claim event: its wait lists on it), which settles the window record now. Without it
+    // the record waits for an unrelated listing: under ETW push the bridge's retry does not list, and a bridge that read
+    // the record a few ms before this mark (the verdict and the banner land together since 9d57b4d) left it unsettled
+    // until the toast was gone - p3a 4.3.48.1693, 3 of 4 window toasts per run.
+    if (newMark && g_ThClaimEvt) SetEvent(g_ThClaimEvt);
 
     // Reads, bounded by the hold's own deadlines and never while one is in flight. Every interval is measured
     // from the last ATTEMPT and stretched by ThCoreRetryDelayMs while the worker's queue refuses (review N7),

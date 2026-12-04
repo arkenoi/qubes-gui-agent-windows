@@ -5290,7 +5290,7 @@ static WCHAR  g_NotifAliveName[96], g_NotifReadyName[96];
 //                     decide whether a toast banner may be mapped at all; created with the other IPC objects, named with
 //                     the same nonce, R/W for the interactive user (everything it writes is untrusted - toastident.h);
 //   g_NotifVerdictEvt - auto-reset, set by the bridge after every record write; in the main loop's wait array.
-//   g_NotifClaimEvt   - auto-reset, set by the hold after every claim it wins for the bridge; in the bridge's wait.
+//   g_NotifClaimEvt   - auto-reset, set by the hold after every claim it wins for the bridge and on a new shown mark; in the bridge's wait.
 static HANDLE g_NotifHoldMap = NULL, g_NotifVerdictEvt = NULL, g_NotifClaimEvt = NULL;
 static void*  g_NotifHoldBase = NULL;
 static WCHAR  g_NotifHoldName[96], g_NotifVerdictName[96], g_NotifClaimName[96];

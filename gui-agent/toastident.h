@@ -664,11 +664,14 @@ TI_INLINE void ThIpcAgentStoreShown(TH_IPC_HEADER* h, int slot, LONG seq)
     TI_STORE32(&ThIpcRecords(h)[slot].AgentShownSeq, seq);
 }
 
-/* AGENT side: mark the record with sequence `seq` as shown (nothing happens when the record is gone). */
-TI_INLINE void ThIpcAgentMarkShown(TH_IPC_HEADER* h, LONG seq)
+/* AGENT side: mark the record with sequence `seq` as shown (nothing happens when the record is gone). Returns 1 when
+ * this call set the mark - the agent re-marks on every SHOW pass, and only the first one has news for the bridge. */
+TI_INLINE int ThIpcAgentMarkShown(TH_IPC_HEADER* h, LONG seq)
 {
     int i = ThIpcFindSeq(h, seq);
-    if (i >= 0) ThIpcAgentStoreShown(h, i, seq);
+    if (i < 0 || TI_LOAD32(&ThIpcRecords(h)[i].AgentShownSeq) == seq) return 0;
+    ThIpcAgentStoreShown(h, i, seq);
+    return 1;
 }
 
 /* Bridge side: the agent's mark on the record with sequence `seq`: TH_AGENT_SHOWN only when the slot that
