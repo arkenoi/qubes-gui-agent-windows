@@ -199,6 +199,14 @@ BOOL ToastCropRequestIdentity(
     IN LONG incarnation
     );
 
+// FOCUS ON CLICK (main.c ToastFocusOnClick, docs/ADR-toasts.md §14). Queue a read of Windows' focused element on
+// the same worker, after a dom0 click on the toast banner `window`; the worker calls ToastFocusOnTextBox(window)
+// when focus is in a text box of it. One pending per window. FALSE when the worker is not running: the banner then
+// stays override-redirect, as a toast did before §14.
+BOOL ToastCropRequestFocusRead(
+    IN HWND window
+    );
+
 // Whether that worker exists on this run - decided at init like everything else here, so a caller can
 // settle its own capability at start instead of discovering it on the first toast.
 BOOL ToastCropWorkerAvailable(void);

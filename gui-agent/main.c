@@ -868,21 +868,36 @@ HWND volatile g_Dom0FocusWindow = NULL;
 // FOCUS ON CLICK - main.h. One window at most: only one can hold dom0 keyboard focus.
 HWND volatile g_ToastFocusWindow = NULL;
 
-void ToastFocusOnClick(IN HWND window)
+// Whether `window` is a tracked override-redirect toast banner - the only window focus on click applies to.
+static BOOL ToastFocusEligible(IN HWND window)
 {
     BOOL toast = FALSE;
-    if (!window || g_ToastFocusWindow == window)
-        return;
     EnterCriticalSection(&g_csWatchedWindows);
     {
         const WINDOW_DATA* data = FindWindowByHandle(window);
         toast = data && data->IsOverrideRedirect && IsShellToastWindow(data);
     }
     LeaveCriticalSection(&g_csWatchedWindows);
-    if (!toast)
+    return toast;
+}
+
+// The vchan thread, on a button-1 release: the read runs on the toastcrop worker (UIA is a cross-process RPC and never
+// runs on this thread, toastcrop.c), which calls ToastFocusOnTextBox when the click put Windows' focus in a text box.
+void ToastFocusOnClick(IN HWND window)
+{
+    if (!window || g_ToastFocusWindow == window || !ToastFocusEligible(window))
+        return;
+    if (!ToastCropRequestFocusRead(window))
+        LogInfo("QGATOASTFOCUS 0x%x clicked: no focus read queued (the toastcrop worker is not running or its queue is full) - stays override-redirect", window);
+}
+
+// The toastcrop worker: Windows' keyboard focus is in a text box of `window`.
+void ToastFocusOnTextBox(IN HWND window)
+{
+    if (!window || g_ToastFocusWindow == window || !ToastFocusEligible(window))   // closed or reused since the click
         return;
     HWND before = (HWND)InterlockedExchangePointer((PVOID volatile*)&g_ToastFocusWindow, window);
-    LogInfo("QGATOASTFOCUS 0x%x clicked: announced WM-managed so dom0 gives it keyboard focus (was 0x%x)", window, before);
+    LogInfo("QGATOASTFOCUS 0x%x clicked into a text box: announced WM-managed so dom0 gives it keyboard focus (was 0x%x)", window, before);
     if (before)
         PokeWindowTrackingFor(before);
     PokeWindowTrackingFor(window);

@@ -27,6 +27,9 @@
 #ifndef UIA_TextControlTypeId
 #define UIA_TextControlTypeId 50020
 #endif
+#ifndef UIA_EditControlTypeId
+#define UIA_EditControlTypeId 50004
+#endif
 
 #include "main.h"
 #include "toastcrop.h"
@@ -233,6 +236,9 @@ static TOAST_PID_ENTRY g_TcPidCache[TOAST_PID_CACHE_SIZE];
 // the cache. Until the worker resolves a slot the window is announced uncropped - the
 // same fail-soft the module already had for a failed measurement.
 #define TC_QUEUE_SIZE 8
+#define TC_REQ_MEASURE  0
+#define TC_REQ_IDENTITY 1
+#define TC_REQ_FOCUS    2
 typedef struct _TC_QUERY_REQ
 {
     HWND  Window;
@@ -243,9 +249,11 @@ typedef struct _TC_QUERY_REQ
     DWORD RawWidth;
     DWORD RawHeight;
     TC_RULE Rule;    // decided at enqueue time from the crop gate's classification (TcQueryCore)
-    // An IDENTITY read for the toast hold (toasthold.c), not a crop measurement: the worker hands the
-    // read to TcReadCardTexts and the texts to ToastHoldApplyIdentity; touches no crop slot. Raw/Menu unused.
-    BOOL  Identity;
+    // TC_REQ_MEASURE: a crop measurement. TC_REQ_IDENTITY: an identity read for the toast hold (toasthold.c) -
+    // the worker hands the read to TcReadCardTexts and the texts to ToastHoldApplyIdentity. TC_REQ_FOCUS: a
+    // focused-element read after a click on the banner (ToastCropRequestFocusRead). The last two touch no
+    // crop slot; Raw/Rule unused.
+    int   Kind;
     LONG  Incarnation;   // identity reads: the requester's incarnation, handed back with the reading
     BOOL  Valid;
 } TC_QUERY_REQ;
@@ -1252,6 +1260,51 @@ end:
     return status;
 }
 
+// THE CLICK'S TARGET, AS WINDOWS FOCUSED IT (docs/ADR-toasts.md §14: the banner is managed «while the user types
+// into a text box in it (Windows focused the box after a dom0 click on the banner)»). TRUE when the element holding
+// Windows' keyboard focus is an Edit and `window`'s element is among its ancestors. A button or the body leaves
+// focus elsewhere, so a click that only closes the toast never frames it (TOASTFOCUSANYCLICK). Read once per
+// click, after the release: if the box has not taken focus yet the read says no, and the next click into it
+// promotes - the same as before this banner was ever promoted. *controlType: what held focus, for the log.
+static BOOL TcFocusInTextBox(IN IUIAutomation* uia, IN HWND window, OUT LONG* controlType)
+{
+    IUIAutomationElement* focused = NULL;
+    IUIAutomationElement* root = NULL;
+    IUIAutomationTreeWalker* walker = NULL;
+    IUIAutomationElement* at = NULL;
+    BOOL inside = FALSE;
+    CONTROLTYPEID ct = 0;
+
+    *controlType = 0;
+    if (FAILED(IUIAutomation_GetFocusedElement(uia, &focused)) || !focused) goto end;
+    if (FAILED(IUIAutomationElement_get_CurrentControlType(focused, &ct))) goto end;
+    *controlType = ct;
+    if (ct != UIA_EditControlTypeId) goto end;
+    if (FAILED(IUIAutomation_ElementFromHandle(uia, window, &root)) || !root) goto end;
+    if (FAILED(IUIAutomation_get_RawViewWalker(uia, &walker)) || !walker) goto end;
+
+    at = focused;
+    IUIAutomationElement_AddRef(at);
+    for (int depth = 0; at && depth < 32 && !inside; depth++)   // a toast's XAML tree is ~10 deep
+    {
+        BOOL same = FALSE;
+        IUIAutomationElement* parent = NULL;
+        if (SUCCEEDED(IUIAutomation_CompareElements(uia, at, root, &same)) && same)
+            inside = TRUE;
+        else if (FAILED(IUIAutomationTreeWalker_GetParentElement(walker, at, &parent)))
+            parent = NULL;
+        IUIAutomationElement_Release(at);
+        at = inside ? NULL : parent;
+    }
+
+end:
+    if (at) IUIAutomationElement_Release(at);
+    if (walker) IUIAutomationTreeWalker_Release(walker);
+    if (root) IUIAutomationElement_Release(root);
+    if (focused) IUIAutomationElement_Release(focused);
+    return inside;
+}
+
 static DWORD WINAPI TcWorkerThread(IN void* param)
 {
     UNREFERENCED_PARAMETER(param);
@@ -1291,7 +1344,18 @@ static DWORD WINAPI TcWorkerThread(IN void* param)
             if (!have)
                 break;
 
-            if (req.Identity)
+            if (req.Kind == TC_REQ_FOCUS)
+            {
+                LONG controlType = 0;
+                if (TcFocusInTextBox(uia, req.Window, &controlType))
+                    ToastFocusOnTextBox(req.Window);
+                else
+                    LogInfo("QGATOASTFOCUS 0x%x clicked: Windows' keyboard focus is not in a text box of it (control type %ld) - stays override-redirect",
+                            req.Window, controlType);
+                continue;
+            }
+
+            if (req.Kind == TC_REQ_IDENTITY)
             {
                 // The toast hold's identity read: same thread, same bounded UIA instance, no crop state. The
                 // read happens HERE (the one UIA translation unit); the hold only applies the texts.
@@ -1313,7 +1377,7 @@ static DWORD WINAPI TcWorkerThread(IN void* param)
 // already-queued duplicate is dropped silently - the slot's RetryAt pacing re-requests it.
 // `identity`: an identity read for the toast hold instead of a measurement (one pending per window).
 static BOOL TcEnqueueQueryLocked(IN HWND window, IN HWND cacheKey, IN const RECT* raw, IN DWORD rawWidth, IN DWORD rawHeight,
-    IN TC_RULE rule, IN BOOL identity, IN LONG incarnation)
+    IN TC_RULE rule, IN int kind, IN LONG incarnation)
 {
     int freeIdx = -1;
 
@@ -1324,10 +1388,10 @@ static BOOL TcEnqueueQueryLocked(IN HWND window, IN HWND cacheKey, IN const RECT
     {
         if (g_TcQueue[i].Valid)
         {
-            if (g_TcQueue[i].Window == window && g_TcQueue[i].Identity == identity &&
-                (identity || (g_TcQueue[i].RawWidth == rawWidth && g_TcQueue[i].RawHeight == rawHeight)))
+            if (g_TcQueue[i].Window == window && g_TcQueue[i].Kind == kind &&
+                (kind != TC_REQ_MEASURE || (g_TcQueue[i].RawWidth == rawWidth && g_TcQueue[i].RawHeight == rawHeight)))
             {
-                if (identity)
+                if (kind == TC_REQ_IDENTITY)
                     g_TcQueue[i].Incarnation = incarnation;   // the pending read answers for the newest life of the window
                 return TRUE; // already pending
             }
@@ -1347,7 +1411,7 @@ static BOOL TcEnqueueQueryLocked(IN HWND window, IN HWND cacheKey, IN const RECT
     g_TcQueue[freeIdx].RawWidth = rawWidth;
     g_TcQueue[freeIdx].RawHeight = rawHeight;
     g_TcQueue[freeIdx].Rule = rule;
-    g_TcQueue[freeIdx].Identity = identity;
+    g_TcQueue[freeIdx].Kind = kind;
     g_TcQueue[freeIdx].Incarnation = incarnation;
     g_TcQueue[freeIdx].Valid = TRUE;
     SetEvent(g_TcWorkQueued);
@@ -1370,7 +1434,22 @@ BOOL ToastCropRequestIdentity(IN HWND window, IN LONG incarnation)
     if (!g_TcWorkerOk)
         return FALSE;
     EnterCriticalSection(&g_TcLock);
-    queued = TcEnqueueQueryLocked(window, window, &none, 0, 0, FALSE, TRUE, incarnation);
+    queued = TcEnqueueQueryLocked(window, window, &none, 0, 0, FALSE, TC_REQ_IDENTITY, incarnation);
+    LeaveCriticalSection(&g_TcLock);
+    return queued;
+}
+
+BOOL ToastCropRequestFocusRead(IN HWND window)
+{
+    RECT none = { 0, 0, 0, 0 };
+    BOOL queued;
+    if (!window)
+        return FALSE;
+    TcInit();
+    if (!g_TcWorkerOk)
+        return FALSE;
+    EnterCriticalSection(&g_TcLock);
+    queued = TcEnqueueQueryLocked(window, window, &none, 0, 0, FALSE, TC_REQ_FOCUS, 0);
     LeaveCriticalSection(&g_TcLock);
     return queued;
 }
@@ -1668,7 +1747,7 @@ BOOL ToastCropLookup(IN const WINDOW_DATA* data, OUT RECT* insets)
         rawc.right = data->X + (LONG)data->Width;
         rawc.bottom = data->Y + (LONG)data->Height;
         slot->ConfirmQueued = TRUE;   // one-shot whether or not the enqueue takes
-        (void)TcEnqueueQueryLocked(data->Handle, TcCacheKey(data), &rawc, slot->RawWidth, slot->RawHeight, FALSE, FALSE, 0);
+        (void)TcEnqueueQueryLocked(data->Handle, TcCacheKey(data), &rawc, slot->RawWidth, slot->RawHeight, FALSE, TC_REQ_MEASURE, 0);
     }
 
     if (!slot->Resolved &&
@@ -1713,7 +1792,7 @@ BOOL ToastCropLookup(IN const WINDOW_DATA* data, OUT RECT* insets)
             // tracking pass so the crop lands within one pass of the answer. Attempt
             // pacing (Attempts/RetryAt above) is unchanged: a lost or unanswered request
             // is simply re-queued at the next retry tick.
-            if (!TcEnqueueQueryLocked(data->Handle, TcCacheKey(data), &raw, data->Width, data->Height, rule, FALSE, 0))
+            if (!TcEnqueueQueryLocked(data->Handle, TcCacheKey(data), &raw, data->Width, data->Height, rule, TC_REQ_MEASURE, 0))
             {
                 // Worker unavailable (thread failed to start, or the queue is full with
                 // other windows). Fall back to the old inline query rather than never

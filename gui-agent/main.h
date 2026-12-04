@@ -820,8 +820,11 @@ void PokeWindowTrackingFor(IN HWND window);
 
 // FOCUS ON CLICK (owner 2026-12-04: prototyped, then «ok lets accept it»; docs/ADR-toasts.md). dom0 never gives keyboard focus to an override-redirect
 // window (gui-daemon's one XSetInputFocus is for docked windows, xside.c:1697), so a toast's text box gets keys only while
-// another window of this VM holds dom0 focus. A click released on a toast announces it WM-managed (UNMAP+MAP ovr=0);
-// the dom0 WM focuses the new managed window, and it returns to override-redirect when dom0 focus leaves it.
+// another window of this VM holds dom0 focus. A click released on a toast (ToastFocusOnClick) asks the toastcrop worker
+// where Windows put keyboard focus; only when it is a text box of that toast (ToastFocusOnTextBox) is the toast announced
+// WM-managed (UNMAP+MAP ovr=0). The dom0 WM focuses the new managed window, and it returns to override-redirect when
+// dom0 focus leaves it. A click on a button or the body never frames it (TOASTFOCUSANYCLICK).
 extern HWND volatile g_ToastFocusWindow;
 void ToastFocusOnClick(IN HWND window);
+void ToastFocusOnTextBox(IN HWND window);
 void ToastFocusRelease(IN HWND window, IN const WCHAR* why);
