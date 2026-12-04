@@ -865,6 +865,38 @@ static HWND volatile g_StartRefusalSaid = NULL;
 // thread, read here by the dismissal on the tracking thread.
 HWND volatile g_Dom0FocusWindow = NULL;
 
+// FOCUS ON CLICK (PROTOTYPE) - main.h. One window at most: only one can hold dom0 keyboard focus.
+HWND volatile g_ToastFocusWindow = NULL;
+
+void ToastFocusOnClick(IN HWND window)
+{
+    BOOL toast = FALSE;
+    if (!window || g_ToastFocusWindow == window)
+        return;
+    EnterCriticalSection(&g_csWatchedWindows);
+    {
+        const WINDOW_DATA* data = FindWindowByHandle(window);
+        toast = data && data->IsOverrideRedirect && IsShellToastWindow(data);
+    }
+    LeaveCriticalSection(&g_csWatchedWindows);
+    if (!toast)
+        return;
+    HWND before = (HWND)InterlockedExchangePointer((PVOID volatile*)&g_ToastFocusWindow, window);
+    LogInfo("QGATOASTFOCUS 0x%x clicked: announced WM-managed so dom0 gives it keyboard focus (prototype; was 0x%x)", window, before);
+    if (before)
+        PokeWindowTrackingFor(before);
+    PokeWindowTrackingFor(window);
+}
+
+void ToastFocusRelease(IN HWND window, IN const WCHAR* why)
+{
+    if (!window ||
+        InterlockedCompareExchangePointer((PVOID volatile*)&g_ToastFocusWindow, NULL, window) != window)
+        return;
+    LogInfo("QGATOASTFOCUS 0x%x %s: back to override-redirect (prototype)", window, why);
+    PokeWindowTrackingFor(window);
+}
+
 // TRUE for events whose effect on eligibility is INVISIBLE to the cheap reject-cache
 // signature (pid/tid/style/exstyle/rect), so a cached rejection cannot be trusted and the
 // window must be interrogated again.
@@ -2511,8 +2543,10 @@ ULONG GetWindowData(IN HWND window, IN OUT WINDOW_DATA** windowData)
         // composes. Silent: this is re-read on every pass.
         const BOOL collapsedSearchBox = kind == ShellSurfaceSearch && ShellSurfaceHostedBySearchApp(entry) &&
             SearchAppCollapsedToBox(entry->Handle);
+        // FOCUS ON CLICK (PROTOTYPE): the clicked toast is framed as if the policy were "all", with the same guards.
+        const BOOL focusClicked = entry->Handle == g_ToastFocusWindow && kind == ShellSurfaceToast;
         if (!collapsedSearchBox && settled &&
-            QgaShellFrameAllowed(g_ShellManaged, (int)kind,
+            QgaShellFrameAllowed(focusClicked ? SHELL_MANAGED_ALL : g_ShellManaged, (int)kind,
                                  entry->Width, entry->Height, g_ScreenWidth, g_ScreenHeight))
         {
             // Cropped only: while Start is open GetWindowData re-reads Windows 11's withheld search
@@ -9090,6 +9124,8 @@ ULONG RemoveWindow(IN OUT WINDOW_DATA *entry)
     // window that lived and was never attributed anywhere is exactly what stage 1 exists
     // to surface, so the line goes out even when every counter but `seen` is zero.
     PwLedgerEmit(entry, L"destroy");
+    if (entry)
+        ToastFocusRelease(entry->Handle, L"removed");   // the banner window is reused: the next toast starts o-r
     // Read before PwDetachWindow frees the broker slot: a slot the broker refused is a fact of that slot, gone once it is
     // unregistered. Only a window we withheld can be reported as closed-while-withheld below.
     ULONG suppressHr = 0;

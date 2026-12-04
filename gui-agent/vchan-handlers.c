@@ -701,6 +701,11 @@ DWORD ProcessButtonEvent(IN HWND window, IN int bx, IN int by, IN unsigned int b
     LogDebug("window 0x%x, (%d,%d), flags 0x%x", window, buttonMsg.x, buttonMsg.y, inputEvent.mi.dwFlags);
     InjectInput(&inputEvent, "SendInput");
 
+    // FOCUS ON CLICK (PROTOTYPE, main.h): on the RELEASE - remapping under a held button would end X's implicit grab and
+    // the release would never reach the guest.
+    if (buttonMsg.button == Button1 && buttonMsg.type == ButtonRelease)
+        ToastFocusOnClick(window);
+
     return ERROR_SUCCESS;
 }
 
@@ -1462,6 +1467,16 @@ static DWORD HandleFocus(IN HWND window)
         return ERROR_UNIDENTIFIED_ERROR;
     }
     LogVerbose("0x%x: type %x, mode %x, detail %x", window, focusMsg.type, focusMsg.mode, focusMsg.detail);
+    // FOCUS ON CLICK (PROTOTYPE, main.h): the clicked toast's dom0 focus, both ends.
+    if (window && window == g_ToastFocusWindow)
+    {
+        if (focusMsg.type == 9)
+            LogInfo("QGATOASTFOCUS 0x%x dom0 keyboard focus IN (mode %u detail %u)", window, focusMsg.mode, focusMsg.detail);
+        else if (focusMsg.mode == 0 || focusMsg.mode == 3)   // NotifyNormal / NotifyWhileGrabbed: focus really moved
+            ToastFocusRelease(window, L"lost dom0 focus");
+        else                                                 // NotifyGrab / NotifyUngrab: a keyboard grab, focus comes back
+            LogInfo("QGATOASTFOCUS 0x%x dom0 focus out by a grab (mode %u) - kept", window, focusMsg.mode);
+    }
 
     if (focusMsg.type == 9) // focus gain
     {
