@@ -7286,7 +7286,11 @@ static BOOL BrokerFreshFrame(IN WINDOW_DATA* e, OUT const BYTE** base, OUT int* 
                             L"%ux%u) - not a resize in flight; forcing broker re-registration",
                             (DWORD)(ULONG_PTR)e->Handle, nowTick - e->PwDimsSince, fw, fh,
                             e->PwWidth, e->PwHeight);
-                    PokeWindowTracking();
+                    // THIS window, queued: a bare poke runs a pass that examines no window unless the 2 s resync is due,
+                    // and BrokerDimsWakeSweep skips a stuck entry, so on a quiet desktop the BROKERREREG arm in
+                    // UpdateWindowData never ran and the pre-strip picture stayed (Mythos audit 2026-12-06 of
+                    // CAPTIONSTRIPLEAVESASHIFTEDFROZENIMAGE).
+                    PokeWindowTrackingFor(e->Handle);
                 }
             }
             // A SLOT THE BROKER HAS NEVER PUBLISHED IS NOT A DIMS MISMATCH, and conflating the
