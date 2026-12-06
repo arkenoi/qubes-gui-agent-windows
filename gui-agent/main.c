@@ -14764,7 +14764,25 @@ typedef enum {
 // puts it, precisely because an LSA secret is NOT consumed the way the registry value is. Without
 // this the agent cannot tell "the secret is there and all is well" from "the password was eaten",
 // and would have to guess - so it would have to stay silent or cry wolf.
-static BOOL AutologonLsaSecretPresent(void)
+// An EMPTY secret is correct only for an account whose password is blank. LogonUser with "" answers
+// ERROR_ACCOUNT_RESTRICTION (1327) for such an account under the default "limit blank passwords to
+// console logon" policy, success with that policy off, and 1326 when the account has a password -
+// the same test guest/set-autologon.ps1 arms on. A password set after arming leaves an empty secret
+// that Windows cannot sign in with: that is "gone", not present.
+static BOOL AutologonBlankPasswordVerified(LPCWSTR user, LPCWSTR dom)
+{
+    HANDLE tok = NULL;
+    if (!user || !user[0])
+        return FALSE;
+    if (LogonUserW(user, (dom && dom[0]) ? dom : L".", L"", LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok))
+    {
+        CloseHandle(tok);
+        return TRUE;
+    }
+    return GetLastError() == ERROR_ACCOUNT_RESTRICTION;
+}
+
+static BOOL AutologonLsaSecretPresent(LPCWSTR user, LPCWSTR dom)
 {
     LSA_OBJECT_ATTRIBUTES oa;
     LSA_HANDLE pol = NULL;
@@ -14780,11 +14798,11 @@ static BOOL AutologonLsaSecretPresent(void)
     key.Buffer = name;
     key.Length = (USHORT)(wcslen(name) * sizeof(WCHAR));
     key.MaximumLength = (USHORT)(key.Length + sizeof(WCHAR));
-    // An EXISTING secret is present whatever its length: guest/set-autologon.ps1 arms a password-less
-    // account with a zero-length secret (verified by LogonUser's 1327), and Length 0 read as "gone"
-    // raised a false desktop-stuck / password-GONE notice on every boot of such a guest.
+    // guest/set-autologon.ps1 arms a password-less account with a ZERO-LENGTH secret (verified by
+    // LogonUser's 1327); Length 0 read as "gone" raised a false desktop-stuck / password-GONE notice on
+    // every boot of such a guest. An empty secret counts only while the account's password is blank.
     if (LsaRetrievePrivateData(pol, &key, &val) == 0 && val)
-        present = TRUE;
+        present = val->Length > 0 || AutologonBlankPasswordVerified(user, dom);
     if (val)
         LsaFreeMemory(val);
     LsaClose(pol);
@@ -14801,7 +14819,7 @@ static AutologonState AutologonEnsure(OUT WCHAR *user, IN size_t ucch,
     static const WCHAR* KEY = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
     HKEY k = NULL;
     LSTATUS st0;
-    WCHAR on[16] = L"", who[64] = L"";
+    WCHAR on[16] = L"", who[64] = L"", whoDom[256] = L"";
     DWORD cb, type;
     BOOL armed = FALSE, countPresent = FALSE, regPw = FALSE;
     BOOL removedCount = FALSE, setArmed = FALSE;
@@ -14826,6 +14844,11 @@ static AutologonState AutologonEnsure(OUT WCHAR *user, IN size_t ucch,
         who[0] = L'\0';
     who[RTL_NUMBER_OF(who) - 1] = L'\0';
     if (user && ucch) (void)StringCchCopy(user, ucch, who);
+    cb = sizeof(whoDom) - sizeof(WCHAR); type = 0;
+    if (RegQueryValueEx(k, L"DefaultDomainName", NULL, &type, (BYTE*)whoDom, &cb)
+        || (type != REG_SZ && type != REG_EXPAND_SZ))
+        whoDom[0] = L'\0';
+    whoDom[RTL_NUMBER_OF(whoDom) - 1] = L'\0';
 
     // THE CAUSE. Its presence is what eats the password, whatever its type.
     cb = 0; type = 0;
@@ -14877,7 +14900,7 @@ static AutologonState AutologonEnsure(OUT WCHAR *user, IN size_t ucch,
 
     // IS THERE STILL A PASSWORD? Without one, everything above is cosmetic: the registry will say
     // armed and the guest will still stop at the sign-in screen.
-    if (!regPw && !AutologonLsaSecretPresent())
+    if (!regPw && !AutologonLsaSecretPresent(who, whoDom))
     {
         if (what && wcch)
             (void)StringCchPrintf(what, wcch, L"AutoLogonCount was %s, AutoAdminLogon was %s",
