@@ -14769,17 +14769,29 @@ typedef enum {
 // console logon" policy, success with that policy off, and 1326 when the account has a password -
 // the same test guest/set-autologon.ps1 arms on. A password set after arming leaves an empty secret
 // that Windows cannot sign in with: that is "gone", not present.
+// A REFUSED "" IS ASKED ONCE PER AGENT PROCESS AND ACCOUNT: the caller runs on every secure-desktop
+// episode (UAC, lock, Ctrl+Alt+Del), and on an account that HAS a password each "" attempt is a failed
+// logon counted toward the lockout threshold - asked per episode, a few UAC prompts could lock the user
+// out. Success and 1327 match the blank and count nothing, so only the refusal is remembered.
 static BOOL AutologonBlankPasswordVerified(LPCWSTR user, LPCWSTR dom)
 {
+    static WCHAR s_Refused[64 + 1 + 256] = L"";
+    WCHAR key[RTL_NUMBER_OF(s_Refused)] = L"";
     HANDLE tok = NULL;
     if (!user || !user[0])
+        return FALSE;
+    (void)StringCchPrintf(key, RTL_NUMBER_OF(key), L"%s\\%s", (dom && dom[0]) ? dom : L".", user);
+    if (s_Refused[0] && _wcsicmp(s_Refused, key) == 0)
         return FALSE;
     if (LogonUserW(user, (dom && dom[0]) ? dom : L".", L"", LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok))
     {
         CloseHandle(tok);
         return TRUE;
     }
-    return GetLastError() == ERROR_ACCOUNT_RESTRICTION;
+    if (GetLastError() == ERROR_ACCOUNT_RESTRICTION)
+        return TRUE;
+    (void)StringCchCopy(s_Refused, RTL_NUMBER_OF(s_Refused), key);
+    return FALSE;
 }
 
 static BOOL AutologonLsaSecretPresent(LPCWSTR user, LPCWSTR dom)
