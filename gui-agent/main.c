@@ -14780,7 +14780,10 @@ static BOOL AutologonLsaSecretPresent(void)
     key.Buffer = name;
     key.Length = (USHORT)(wcslen(name) * sizeof(WCHAR));
     key.MaximumLength = (USHORT)(key.Length + sizeof(WCHAR));
-    if (LsaRetrievePrivateData(pol, &key, &val) == 0 && val && val->Length > 0)
+    // An EXISTING secret is present whatever its length: guest/set-autologon.ps1 arms a password-less
+    // account with a zero-length secret (verified by LogonUser's 1327), and Length 0 read as "gone"
+    // raised a false desktop-stuck / password-GONE notice on every boot of such a guest.
+    if (LsaRetrievePrivateData(pol, &key, &val) == 0 && val)
         present = TRUE;
     if (val)
         LsaFreeMemory(val);
