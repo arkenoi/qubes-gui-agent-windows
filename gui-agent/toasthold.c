@@ -64,6 +64,8 @@ typedef struct _TH_STACK_CARD
     ULONGLONG FirstSeen;      // the read that first showed this content
     BOOL      Titled;         // the read found its title (an untitled card is re-read within its bound)
     BOOL      Excluded;       // kept out of this window: the bridge has it, or it is still being decided
+    BOOL      Stacks;         // a reminder (PriorityToastView*): on screen until the user acts, so its end is
+                              // TH_REMINDER_END_MS, as for a reminder at the bottom (ThCoreBannerDue)
 } TH_STACK_CARD;
 
 typedef struct _TH_ENTRY
@@ -840,7 +842,12 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
                 cardRaw = r.Verdict;
                 sc->Verdict = ThCoreDeadVerdict(r.Seq, r.Verdict, deadSeq);
             }
-            const BOOL ended = (now - sc->FirstSeen) >= TH_BANNER_END_MS;
+            // A REMINDER ABOVE ANOTHER CARD ENDS WHEN A REMINDER ENDS. With TH_BANNER_END_MS for every card, a second
+            // reminder stacked on a first whose verdict came later than 4.5 s was claimed here and reached dom0 without
+            // its buttons (Mythos audit 2026-12-06 of TOASTREMINDERFWDBLIND; ADR-toasts 11 rule 2, 13 "waits for the
+            // verdict for as long as the banner lives"). Undecided, it is kept out of this window up to 30 s.
+            const ULONGLONG cardEnd = sc->Stacks ? TH_REMINDER_END_MS : TH_BANNER_END_MS;
+            const BOOL ended = (now - sc->FirstSeen) >= cardEnd;
             // THE SAME CLAIM PER CARD (ADR-toasts 13): pending at the card's end -> claimed for the bridge, never shown here;
             // pending with the bridge down -> shown only on a won window claim.
             if (cardRaw == TH_VERDICT_PENDING && g_ThIpc && (!in.BridgeUp || ended))
@@ -868,8 +875,9 @@ TH_DECISION ToastHoldDecide(IN const WINDOW_DATA* entry)
                 sc->Excluded = TiVerdictSuppresses(sc->Verdict);
             if (in.BridgeUp && undecided && !ended)
             {
-                stackDue = ThMinTick(ThMinTick(stackDue, now + TH_HOLD_RECHECK_MS), sc->FirstSeen + TH_BANNER_END_MS);
-                if (!sc->Titled) rereadUntitled = TRUE;
+                stackDue = ThMinTick(ThMinTick(stackDue, now + TH_HOLD_RECHECK_MS), sc->FirstSeen + cardEnd);
+                // The untitled re-read keeps the banner's bound whatever the card: a timed re-read is not stretched.
+                if (!sc->Titled && (now - sc->FirstSeen) < TH_BANNER_END_MS) rereadUntitled = TRUE;
             }
             if (sc->Excluded) mask |= 1u << k;
             // A card's record found, or its verdict moved, is said too: the line then names the toast each
@@ -1883,6 +1891,7 @@ void ToastHoldApplyIdentity(IN HWND window, IN LONG incarnation, IN TOAST_CARD_S
                 next[k].Rect = texts->Card[k].Rect;
                 next[k].FirstSeen = now;
                 next[k].Titled = texts->Card[k].Titled;
+                next[k].Stacks = texts->Card[k].Stacks;   // from this read: the card's view, not its history
                 next[k].Excluded = TRUE;
                 for (int j = 0; j < oldCount; j++)
                     if (e->Stack[j].Ident.Combined != 0 && e->Stack[j].Ident.Combined == cardIdent[k].Combined)
