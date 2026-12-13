@@ -39,6 +39,7 @@
 #include "send.h"
 #include "perwindow.h"
 #include "workarea.h"
+#include "kbdlayout.h"
 #include <sddl.h>
 #include <wtsapi32.h>
 #pragma comment(lib, "wtsapi32.lib")   // WTSQuerySessionInformation for the broker's launch user
@@ -18458,6 +18459,9 @@ static ULONG WINAPI WatchForEvents(void)
                 // usable workspace (config/qubesdb/inference - see workarea.h).
                 WorkAreaInit();
                 WorkAreaApply();
+
+                // Follow dom0's keyboard layout (qubesdb /keyboard-layout; see kbdlayout.h). Idempotent.
+                KbdLayoutInit();
 
                 // M6: arm the IDD's mode list with the computed set (target +
                 // maximize/tile-half) once per process, before capture starts, so

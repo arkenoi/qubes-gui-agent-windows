@@ -79,6 +79,7 @@ static DWORD InjectInput(IN INPUT* inputEvent, IN const char* what)
 
 
 #include "workarea.h"
+#include "kbdlayout.h"
 #include "perf.h"
 
 // Protocol 1.9 proposal (DESIGN-workarea-propagation.md): daemon-sent work area.
@@ -445,6 +446,11 @@ static DWORD HandleKeypress(IN HWND window)
         inputEvent.ki.dwFlags = KEYEVENTF_KEYUP;
         InjectInput(&inputEvent, "SendInput(KEYEVENTF_KEYUP)");
     }
+
+    // dom0's active layout group rides in bits 13-14 of the X state (the daemon copies the event's state): switch the
+    // guest to that group's layout before the key goes in (kbdlayout.h).
+    if (keyMsg.type == KeyPress)
+        KbdLayoutFollowGroup((keyMsg.state >> 13) & 3);
 
     // produce the key press/release
     status = SynthesizeKeycode(keyMsg.keycode, keyMsg.type != KeyPress);
