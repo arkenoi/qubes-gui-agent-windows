@@ -6,8 +6,11 @@
  * ("layout+variant+options", each list comma-separated: "us++compose:rwin", "us,ru++grp:alt_shift_toggle"; measured on
  * win11r-sct4 2026-12-13: "us++compose:rwin"), the same key the Linux agent's qubes-keymap.sh applies with setxkbmap.
  * This module watches it, maps each layout/variant to a Windows keyboard layout id, loads those layouts and activates
- * the one of the XKB group dom0 is in: the group rides in bits 13-14 of every key event's state (the daemon copies the
- * X event's state, xside.c), so a layout switch in dom0 reaches the guest with the next key.
+ * the first. The value is dom0's SELECTED layout, one group: qvm_start_daemon's XWatcher writes
+ * languages[lockedGroup]+variants[lockedGroup]+options on every switch, and qvm-prefs refuses a list ("Invalid keyboard
+ * layout provided", measured 2026-12-13 for "us,ru++"). So a switch in dom0 arrives as a NEW VALUE, and the XKB group
+ * in a key event's state (bits 13-14) is not consulted: it indexes dom0's own list, not this one - with dom0 on the
+ * second of "us,ru" the value is "ru++" and the keys carry group 1.
  *
  * A layout or variant with no Windows equivalent is logged and left alone - never approximated. XKB options (compose,
  * the group-switch key) have no Windows counterpart and are logged once per value.
@@ -18,6 +21,7 @@
 // Start the qubesdb watch thread (idempotent; safe to call at every vchan connect).
 void KbdLayoutInit(void);
 
-// Called for every key event from dom0 with the XKB group from its state ((state >> 13) & 3). Activates that group's
-// layout when the group differs from the one last activated. Cheap when nothing changed.
-void KbdLayoutFollowGroup(unsigned group);
+// Called for every key press from dom0, before it is injected. Delivers a switch that has not reached a window yet (no
+// window was in front when the value arrived - the boot case - or the one in front refused it) to the window in front
+// now. Cheap when nothing is pending.
+void KbdLayoutOnKeyPress(void);

@@ -40,7 +40,7 @@ static const struct { const char *layout; const char *variant; const WCHAR *klid
 static SRWLOCK g_KlLock = SRWLOCK_INIT;
 static HKL g_KlHkl[KL_MAX_GROUPS];      // NULL: that group has no Windows layout (or the value has fewer groups)
 static unsigned g_KlGroups;
-static LONG g_KlActiveGroup = -1;       // the group last asked for; -1 forces the next key to activate
+static LONG g_KlActiveGroup = -1;       // the group last activated; -1 until the first value arrives
 static BOOL g_KlPending;                // the last ask did not reach a window (under g_KlLock) ...
 static HWND g_KlPendingFg;              // ... this one: tried again only once the foreground window is another
 static LONG g_KlStarted;
@@ -88,20 +88,19 @@ static void KlActivateGroup(unsigned group, const char *why)
             (void *)now);
 }
 
-void KbdLayoutFollowGroup(unsigned group)
+// The key's XKB group is deliberately not an argument (kbdlayout.h): following it cleared the pending boot switch and
+// sent nothing whenever dom0 was on a layout other than its first - the group was past this one-group value's end.
+void KbdLayoutOnKeyPress(void)
 {
-    group &= 3;
-    if ((LONG)group != InterlockedCompareExchange(&g_KlActiveGroup, 0, 0))
-    {
-        KlActivateGroup(group, "dom0 group in key state");
-        return;
-    }
     AcquireSRWLockShared(&g_KlLock);
     BOOL pending = g_KlPending;
     HWND pendingFg = g_KlPendingFg;
     ReleaseSRWLockShared(&g_KlLock);
     if (pending && GetForegroundWindow() != pendingFg)
-        KlActivateGroup(group, "another window in front after an undelivered switch");
+    {
+        LONG cur = InterlockedCompareExchange(&g_KlActiveGroup, 0, 0);
+        KlActivateGroup(cur >= 0 ? (unsigned)cur : 0, "another window in front after an undelivered switch");
+    }
 }
 
 // Split s in place at sep into at most max fields and return the count. EMPTY fields are kept - "us++compose:rwin" has

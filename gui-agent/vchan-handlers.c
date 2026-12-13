@@ -447,10 +447,9 @@ static DWORD HandleKeypress(IN HWND window)
         InjectInput(&inputEvent, "SendInput(KEYEVENTF_KEYUP)");
     }
 
-    // dom0's active layout group rides in bits 13-14 of the X state (the daemon copies the event's state): switch the
-    // guest to that group's layout before the key goes in (kbdlayout.h).
+    // A layout switch from dom0 that reached no window yet goes to the window in front before this key does (kbdlayout.h).
     if (keyMsg.type == KeyPress)
-        KbdLayoutFollowGroup((keyMsg.state >> 13) & 3);
+        KbdLayoutOnKeyPress();
 
     // produce the key press/release
     status = SynthesizeKeycode(keyMsg.keycode, keyMsg.type != KeyPress);
