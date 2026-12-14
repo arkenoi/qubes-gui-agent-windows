@@ -55,6 +55,7 @@
     <ClInclude Include="..\..\gui-agent\vchan-handlers.h" />
     <ClInclude Include="..\..\gui-agent\workarea.h" />
     <ClInclude Include="..\..\gui-agent\kbdlayout.h" />
+    <ClInclude Include="..\..\gui-agent\kbdlayout-map.h" />
     <ClInclude Include="..\..\gui-agent\vchan.h" />
     <ClInclude Include="..\..\gui-agent\debug.h" />
     <ClInclude Include="..\..\gui-agent\xorg-keymap.h" />

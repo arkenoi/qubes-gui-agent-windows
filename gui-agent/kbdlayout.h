@@ -12,7 +12,10 @@
  * in a key event's state (bits 13-14) is not consulted: it indexes dom0's own list, not this one - with dom0 on the
  * second of "us,ru" the value is "ru++" and the keys carry group 1.
  *
- * A layout or variant with no Windows equivalent is logged and left alone - never approximated. XKB options (compose,
+ * The map (kbdlayout-map.h) is GENERATED from xkeyboard-config and the Windows layouts' own tables
+ * (tools/kbdmap/gen-kbdlayout-map.py): exact, AltGr extras differing, symbol keys differing, or up to 8 letter keys
+ * differing - the keys are logged on apply. A variant further from every Windows layout is logged and left alone;
+ * those need generated Windows layouts (owner 2026-12-14: «map them all»). XKB options (compose,
  * the group-switch key) have no Windows counterpart and are logged once per value.
  */
 #pragma once
