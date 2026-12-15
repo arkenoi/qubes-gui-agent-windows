@@ -9077,6 +9077,26 @@ BOOL DaemonSettleWorkPending(void)
     return pending;
 }
 
+// The off-frame settle of a released press-frozen window, on EVERY main-loop wake: DaemonSettleSweep runs only when the
+// wait times out, and steady dom0 pointer motion wakes the loop every few ms, so the click's repaint waited for the
+// pointer to stop (OFFICEHOMECLICKLAG, the 5b77e0e fix's measured-by-reading limit). Only the due settle runs here -
+// the sweep's moves, shadows and latch checks stay on its timeout path.
+static void PwSettleOffFrameSweep(void)
+{
+    DWORD now = GetTickCount();
+    EnterCriticalSection(&g_csWatchedWindows);
+    for (LIST_ENTRY* e = g_WatchedWindowsList.Flink; e != &g_WatchedWindowsList; e = e->Flink)
+    {
+        WINDOW_DATA* entry = CONTAINING_RECORD(e, WINDOW_DATA, ListEntry);
+        if (entry->Synthesized || entry->DeletePending || !PwSettleOffFrameDue(entry, now))
+            continue;
+        LogInfo("QGADRAG,ev=settle-offframe,hwnd=0x%x,quiet=%lu,wake=any",
+            (uint32_t)(ULONG_PTR)entry->Handle, now - entry->PwLastMoveTick);
+        PwSettleWindow(entry);
+    }
+    LeaveCriticalSection(&g_csWatchedWindows);
+}
+
 // Timer-driven settle: everything the frame loop would do for a window once a daemon drive
 // ends, for the case where NO frame ever arrives to do it (a fully static desktop after a
 // drag - review finding: the settle was frame-gated, so held damage and the resting-place
@@ -18068,6 +18088,8 @@ static ULONG WINAPI WatchForEvents(void)
         // fall through - the capture-retry logic after the switch also keys on timeouts).
         if (WAIT_TIMEOUT == signaledEvent && g_VchanClientConnected)
             DaemonSettleSweep();
+        else if (g_VchanClientConnected)
+            PwSettleOffFrameSweep();
         // A held window's starve report fell due with no frame walk to read it (ADR-capture 33 item 5): one more consume
         // pass re-reads every hold and reports the one past its bound. The secure-desktop report needs nothing here:
         // the loop observes the input desktop on every wake below.
