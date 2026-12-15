@@ -9126,12 +9126,9 @@ void DaemonSettleSweep(void)
         if (ProtoDragOn())
             LogInfo("QGAPROTO,msg=DRAGLATCH,hwnd=0x%x,ev=stuck,armed=0",
                 (uint32_t)(ULONG_PTR)g_InputDragWindow);
-        HWND stuck = g_InputDragWindow;
         g_InputDragWindow = NULL;
         g_InputDragOriginValid = FALSE;
         DragAnnounceClear(); // the servo's history dies with the latch it belongs to
-        // The disarm stands in for the release that never came: it ends the press freeze the same way.
-        PwSettleOnRelease(stuck);
     }
 
     EnterCriticalSection(&g_csWatchedWindows);
