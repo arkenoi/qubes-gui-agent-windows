@@ -9049,6 +9049,17 @@ void ApplyAllPendingDaemonMoves(void)
 
 // Does any window still owe daemon-settle work (a withheld announce, an unapplied daemon
 // move, or held damage)? Decides whether the pump may sleep forever or must wake to sweep.
+static void PwSettleWindow(WINDOW_DATA* entry);
+static BOOL PwSettleOffFrameDue(const WINDOW_DATA* entry, DWORD now);
+
+// A window waits for its settle while the freeze or the drag-slice claims its channel and the press latch
+// no longer holds it. Never while latched: a held press, however slow the drag, stays frozen.
+static BOOL PwSettleOffFrameArmed(const WINDOW_DATA* entry)
+{
+    return entry->PwSettleDue && (entry->PwDragFrozen || entry->PwDragSlice) &&
+        entry->Handle != g_InputDragWindow;
+}
+
 BOOL DaemonSettleWorkPending(void)
 {
     BOOL pending = FALSE;
@@ -9057,7 +9068,10 @@ BOOL DaemonSettleWorkPending(void)
          e != &g_WatchedWindowsList && !pending; e = e->Flink)
     {
         WINDOW_DATA* entry = CONTAINING_RECORD(e, WINDOW_DATA, ListEntry);
-        pending = entry->DaemonMovePending || entry->CfgPendingPos || entry->DaemonDamageHeld;
+        // A frozen or drag-sliced window waiting for its settle is work too: the claim on its channel
+        // swallows every dirty mark, so without this bound a still screen never repaints it.
+        pending = entry->DaemonMovePending || entry->CfgPendingPos || entry->DaemonDamageHeld ||
+            PwSettleOffFrameArmed(entry);
     }
     LeaveCriticalSection(&g_csWatchedWindows);
     return pending;
@@ -9124,6 +9138,13 @@ void DaemonSettleSweep(void)
         // window's OLD screen region - the exact mis-paint the hold prevents.
         if (g_InputDragFreeze && g_InputDragOriginValid && entry->Handle == g_InputDragWindow)
             continue;
+        // The move/drag settle the frame walk would run on the next frame, when none comes.
+        if (PwSettleOffFrameDue(entry, GetTickCount()))
+        {
+            LogInfo("QGADRAG,ev=settle-offframe,hwnd=0x%x,quiet=%lu",
+                (uint32_t)(ULONG_PTR)entry->Handle, GetTickCount() - entry->PwLastMoveTick);
+            PwSettleWindow(entry);
+        }
         if (entry->DaemonDamageHeld &&
             (entry->DaemonStreamTick == 0 ||
              GetTickCount() - entry->DaemonStreamTick >= DAEMON_DRIVE_ACTIVE_MS))
@@ -12984,6 +13005,72 @@ static HWND g_LastPopupDamageWindow = NULL;
 // right back into the motion.
 #define PW_MOVE_SETTLE_MS 150
 
+// The move/drag settle: what ends a window's motion suppression. The frame walk runs it on the first
+// frame PW_MOVE_SETTLE_MS after the last motion; DaemonSettleSweep runs it when no such frame comes.
+// Off-frame it is the only path for a window whose channel the content freeze or the drag-slice still
+// claims: that claim swallows every dirty mark, so on a still screen the pre-press bitmap stayed until an
+// unrelated paint (OFFICEHOMECLICKLAG: a click on Word, its new pane at dom0 4.4-10.5 s late on Win10).
+// Caller holds g_csWatchedWindows.
+static void PwSettleWindow(WINDOW_DATA* entry)
+{
+    // Quiet for PW_MOVE_SETTLE_MS: motion is over. Recapture once,
+    // regardless of where this frame's damage landed.
+    entry->PwSettleDue = FALSE;
+
+    // Motion is over, and a full recapture is about to happen anyway: this is
+    // the moment to fix the visible-rect offset, which a move can invalidate
+    // (stale crop = the window's invisible border inside the buffer, drawn by
+    // dom0 at the visible-rect position - the 7 px black band on one edge).
+    // Doing it here rather than per move keeps the correction free.
+    if (entry->PwCropStale)
+    {
+        entry->PwCropStale = FALSE;
+        PwRefreshCrop(entry);
+    }
+    if (entry->PwDragFrozen)
+    {
+        // The drag froze this window's content: dom0 has been showing
+        // the pre-drag bitmap. This settle is therefore not an
+        // optimisation, it is the ONLY thing that makes the window
+        // correct again - it must fire, and it must send the whole
+        // window rather than a diff against a buffer that never moved.
+        entry->PwDragFrozen = FALSE;
+        entry->PwSliceNeedsFull = TRUE;
+        // Hand the channel back BEFORE the settle mark, or the ownership
+        // latch swallows it and dom0 keeps the pre-drag bitmap forever.
+        WcSetDdaOwned(entry->Handle, FALSE);
+        LogInfo("QGADRAGFREEZE,ev=settle,hwnd=0x%x",
+            (uint32_t)(ULONG_PTR)entry->Handle);
+    }
+    if (entry->PwDragSlice)
+    {
+        // Release the drag-slice BEFORE the settle mark, or the
+        // ddaOwned latch swallows it and the last slice copy becomes
+        // the FINAL content dom0 ever receives - the exact D2 failure
+        // mode. The one authoritative off-drag PrintWindow below also
+        // absorbs any slice-vs-PrintWindow source difference (alpha
+        // byte, Win11 rounded corners) as a one-time transition, and
+        // its row-diff sends only what actually differs. DDA steady
+        // state then re-establishes through its own WcPrefill path
+        // once the window is quiet and eligible again.
+        entry->PwDragSlice = FALSE;
+        entry->PwDdaActive = FALSE;
+        WcSetDdaOwned(entry->Handle, FALSE);
+        LogInfo("QGADRAGSLICE,ev=settle,hwnd=0x%x,holds=%u",
+            (uint32_t)(ULONG_PTR)entry->Handle, entry->PwDragHoldFrames);
+    }
+    LogDebug("QGADRAG,ev=settle,hwnd=0x%x",
+        (uint32_t)(ULONG_PTR)entry->Handle);
+    WcMarkDirty(entry->Handle);
+}
+
+// An armed off-frame settle is due once PW_MOVE_SETTLE_MS passed since the window's last latched or moving
+// frame - the frame walk's own quiet condition.
+static BOOL PwSettleOffFrameDue(const WINDOW_DATA* entry, DWORD now)
+{
+    return PwSettleOffFrameArmed(entry) && now - entry->PwLastMoveTick >= PW_MOVE_SETTLE_MS;
+}
+
 // Copy `area` (screen coords) of the mapped desktop frame into a slice-fed window's
 // per-window buffer and send the matching window-relative damage. Clips to the screen,
 // the window rect, and the granted buffer geometry; silently skips when the frame is
@@ -16400,55 +16487,7 @@ static ULONG ProcessNewFrame(IN const CAPTURE_FRAME* frame, IN const BYTE* frame
                 }
                 else if (entry->PwSettleDue)
                 {
-                    // Quiet for PW_MOVE_SETTLE_MS: motion is over. Recapture once,
-                    // regardless of where this frame's damage landed.
-                    entry->PwSettleDue = FALSE;
-
-                    // Motion is over, and a full recapture is about to happen anyway: this is
-                    // the moment to fix the visible-rect offset, which a move can invalidate
-                    // (stale crop = the window's invisible border inside the buffer, drawn by
-                    // dom0 at the visible-rect position - the 7 px black band on one edge).
-                    // Doing it here rather than per move keeps the correction free.
-                    if (entry->PwCropStale)
-                    {
-                        entry->PwCropStale = FALSE;
-                        PwRefreshCrop(entry);
-                    }
-                    if (entry->PwDragFrozen)
-                    {
-                        // The drag froze this window's content: dom0 has been showing
-                        // the pre-drag bitmap. This settle is therefore not an
-                        // optimisation, it is the ONLY thing that makes the window
-                        // correct again - it must fire, and it must send the whole
-                        // window rather than a diff against a buffer that never moved.
-                        entry->PwDragFrozen = FALSE;
-                        entry->PwSliceNeedsFull = TRUE;
-                        // Hand the channel back BEFORE the settle mark, or the ownership
-                        // latch swallows it and dom0 keeps the pre-drag bitmap forever.
-                        WcSetDdaOwned(entry->Handle, FALSE);
-                        LogInfo("QGADRAGFREEZE,ev=settle,hwnd=0x%x",
-                            (uint32_t)(ULONG_PTR)entry->Handle);
-                    }
-                    if (entry->PwDragSlice)
-                    {
-                        // Release the drag-slice BEFORE the settle mark, or the
-                        // ddaOwned latch swallows it and the last slice copy becomes
-                        // the FINAL content dom0 ever receives - the exact D2 failure
-                        // mode. The one authoritative off-drag PrintWindow below also
-                        // absorbs any slice-vs-PrintWindow source difference (alpha
-                        // byte, Win11 rounded corners) as a one-time transition, and
-                        // its row-diff sends only what actually differs. DDA steady
-                        // state then re-establishes through its own WcPrefill path
-                        // once the window is quiet and eligible again.
-                        entry->PwDragSlice = FALSE;
-                        entry->PwDdaActive = FALSE;
-                        WcSetDdaOwned(entry->Handle, FALSE);
-                        LogInfo("QGADRAGSLICE,ev=settle,hwnd=0x%x,holds=%u",
-                            (uint32_t)(ULONG_PTR)entry->Handle, entry->PwDragHoldFrames);
-                    }
-                    LogDebug("QGADRAG,ev=settle,hwnd=0x%x",
-                        (uint32_t)(ULONG_PTR)entry->Handle);
-                    WcMarkDirty(entry->Handle);
+                    PwSettleWindow(entry);
                 }
                 else
                 {
