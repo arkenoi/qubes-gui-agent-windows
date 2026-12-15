@@ -651,6 +651,8 @@ DWORD ProcessButtonEvent(IN HWND window, IN int bx, IN int by, IN unsigned int b
     // press, cleared on ANY release so the latch can never stick if the press and release
     // land on different windows.
     g_InputDragLastEventTick = GetTickCount();
+    // The window this press latched, if this is its release: the release settles THAT window, wherever it lands.
+    HWND releasedLatch = (buttonMsg.button == Button1 && buttonMsg.type == ButtonRelease) ? g_InputDragWindow : NULL;
     if (buttonMsg.button == Button1)
     {
         g_InputDragWindow = (buttonMsg.type == ButtonPress) ? window : NULL;
@@ -710,6 +712,9 @@ DWORD ProcessButtonEvent(IN HWND window, IN int bx, IN int by, IN unsigned int b
     // the release would never reach the guest.
     if (buttonMsg.button == Button1 && buttonMsg.type == ButtonRelease)
         ToastFocusOnClick(window);
+
+    // The release ends the press freeze: settle the latched window now (ADR-capture 4, event-driven).
+    PwSettleOnRelease(releasedLatch);
 
     return ERROR_SUCCESS;
 }

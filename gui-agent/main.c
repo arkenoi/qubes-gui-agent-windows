@@ -9050,14 +9050,24 @@ void ApplyAllPendingDaemonMoves(void)
 // Does any window still owe daemon-settle work (a withheld announce, an unapplied daemon
 // move, or held damage)? Decides whether the pump may sleep forever or must wake to sweep.
 static void PwSettleWindow(WINDOW_DATA* entry);
-static BOOL PwSettleOffFrameDue(const WINDOW_DATA* entry, DWORD now);
 
-// A window waits for its settle while the freeze or the drag-slice claims its channel and the press latch
-// no longer holds it. Never while latched: a held press, however slow the drag, stays frozen.
-static BOOL PwSettleOffFrameArmed(const WINDOW_DATA* entry)
+// The settle of a press-frozen window, driven by the left button's RELEASE (ADR-capture 4, owner 2026-12-15: a delay
+// after an event is a timer, not the event). While the button is down the freeze or the drag-slice holds the window's
+// channel; the release ends that, so the window is recaptured now and its later paints take the ordinary damage path.
+// Without this a still screen sends no further frame, and dom0 keeps the pre-press picture (OFFICEHOMECLICKLAG).
+void PwSettleOnRelease(HWND window)
 {
-    return entry->PwSettleDue && (entry->PwDragFrozen || entry->PwDragSlice) &&
-        entry->Handle != g_InputDragWindow;
+    if (!window)
+        return;
+    EnterCriticalSection(&g_csWatchedWindows);
+    WINDOW_DATA* entry = FindWindowByHandle(window);
+    if (entry && !entry->Synthesized && !entry->DeletePending && entry->PwSettleDue &&
+        (entry->PwDragFrozen || entry->PwDragSlice))
+    {
+        LogInfo("QGADRAG,ev=settle-release,hwnd=0x%x", (uint32_t)(ULONG_PTR)entry->Handle);
+        PwSettleWindow(entry);
+    }
+    LeaveCriticalSection(&g_csWatchedWindows);
 }
 
 BOOL DaemonSettleWorkPending(void)
@@ -9068,33 +9078,10 @@ BOOL DaemonSettleWorkPending(void)
          e != &g_WatchedWindowsList && !pending; e = e->Flink)
     {
         WINDOW_DATA* entry = CONTAINING_RECORD(e, WINDOW_DATA, ListEntry);
-        // A frozen or drag-sliced window waiting for its settle is work too: the claim on its channel
-        // swallows every dirty mark, so without this bound a still screen never repaints it.
-        pending = entry->DaemonMovePending || entry->CfgPendingPos || entry->DaemonDamageHeld ||
-            PwSettleOffFrameArmed(entry);
+        pending = entry->DaemonMovePending || entry->CfgPendingPos || entry->DaemonDamageHeld;
     }
     LeaveCriticalSection(&g_csWatchedWindows);
     return pending;
-}
-
-// The off-frame settle of a released press-frozen window, on EVERY main-loop wake: DaemonSettleSweep runs only when the
-// wait times out, and steady dom0 pointer motion wakes the loop every few ms, so the click's repaint waited for the
-// pointer to stop (OFFICEHOMECLICKLAG, the 5b77e0e fix's measured-by-reading limit). Only the due settle runs here -
-// the sweep's moves, shadows and latch checks stay on its timeout path.
-static void PwSettleOffFrameSweep(void)
-{
-    DWORD now = GetTickCount();
-    EnterCriticalSection(&g_csWatchedWindows);
-    for (LIST_ENTRY* e = g_WatchedWindowsList.Flink; e != &g_WatchedWindowsList; e = e->Flink)
-    {
-        WINDOW_DATA* entry = CONTAINING_RECORD(e, WINDOW_DATA, ListEntry);
-        if (entry->Synthesized || entry->DeletePending || !PwSettleOffFrameDue(entry, now))
-            continue;
-        LogInfo("QGADRAG,ev=settle-offframe,hwnd=0x%x,quiet=%lu,wake=any",
-            (uint32_t)(ULONG_PTR)entry->Handle, now - entry->PwLastMoveTick);
-        PwSettleWindow(entry);
-    }
-    LeaveCriticalSection(&g_csWatchedWindows);
 }
 
 // Timer-driven settle: everything the frame loop would do for a window once a daemon drive
@@ -9158,13 +9145,6 @@ void DaemonSettleSweep(void)
         // window's OLD screen region - the exact mis-paint the hold prevents.
         if (g_InputDragFreeze && g_InputDragOriginValid && entry->Handle == g_InputDragWindow)
             continue;
-        // The move/drag settle the frame walk would run on the next frame, when none comes.
-        if (PwSettleOffFrameDue(entry, GetTickCount()))
-        {
-            LogInfo("QGADRAG,ev=settle-offframe,hwnd=0x%x,quiet=%lu",
-                (uint32_t)(ULONG_PTR)entry->Handle, GetTickCount() - entry->PwLastMoveTick);
-            PwSettleWindow(entry);
-        }
         if (entry->DaemonDamageHeld &&
             (entry->DaemonStreamTick == 0 ||
              GetTickCount() - entry->DaemonStreamTick >= DAEMON_DRIVE_ACTIVE_MS))
@@ -13084,12 +13064,6 @@ static void PwSettleWindow(WINDOW_DATA* entry)
     WcMarkDirty(entry->Handle);
 }
 
-// An armed off-frame settle is due once PW_MOVE_SETTLE_MS passed since the window's last latched or moving
-// frame - the frame walk's own quiet condition.
-static BOOL PwSettleOffFrameDue(const WINDOW_DATA* entry, DWORD now)
-{
-    return PwSettleOffFrameArmed(entry) && now - entry->PwLastMoveTick >= PW_MOVE_SETTLE_MS;
-}
 
 // Copy `area` (screen coords) of the mapped desktop frame into a slice-fed window's
 // per-window buffer and send the matching window-relative damage. Clips to the screen,
@@ -18088,8 +18062,6 @@ static ULONG WINAPI WatchForEvents(void)
         // fall through - the capture-retry logic after the switch also keys on timeouts).
         if (WAIT_TIMEOUT == signaledEvent && g_VchanClientConnected)
             DaemonSettleSweep();
-        else if (g_VchanClientConnected)
-            PwSettleOffFrameSweep();
         // A held window's starve report fell due with no frame walk to read it (ADR-capture 33 item 5): one more consume
         // pass re-reads every hold and reports the one past its bound. The secure-desktop report needs nothing here:
         // the loop observes the input desktop on every wake below.

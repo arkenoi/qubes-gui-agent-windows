@@ -785,6 +785,10 @@ void ApplyAllPendingDaemonMoves(void);
 // move, held damage) - the pump then bounds its wait instead of sleeping forever.
 BOOL DaemonSettleWorkPending(void);
 
+// The left button's release settles the window its press froze (ADR-capture 4: driven by the event, never a timer).
+// Takes g_csWatchedWindows itself; pump thread only.
+void PwSettleOnRelease(HWND window);
+
 // Timer-driven settle for the no-frames case (static desktop after a drag): flush,
 // apply, and release held damage for every window. Takes g_csWatchedWindows itself.
 void DaemonSettleSweep(void);
