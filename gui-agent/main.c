@@ -9051,10 +9051,10 @@ void ApplyAllPendingDaemonMoves(void)
 // move, or held damage)? Decides whether the pump may sleep forever or must wake to sweep.
 static void PwSettleWindow(WINDOW_DATA* entry);
 
-// The settle of a press-frozen window, driven by the left button's RELEASE (ADR-capture 4, owner 2026-12-15: a delay
-// after an event is a timer, not the event). While the button is down the freeze or the drag-slice holds the window's
-// channel; the release ends that, so the window is recaptured now and its later paints take the ordinary damage path.
-// Without this a still screen sends no further frame, and dom0 keeps the pre-press picture (OFFICEHOMECLICKLAG).
+// The settle of a press-frozen window, driven by the left button's RELEASE (ADR-capture 4: a delay after an event is a
+// timer, not the event). While the button is down the freeze or the drag-slice holds the window's channel; the release
+// ends that, so the window is recaptured now and its later paints take the ordinary damage path. Without this a still
+// screen sends no further frame, and dom0 keeps the pre-press picture.
 void PwSettleOnRelease(HWND window)
 {
     if (!window)
@@ -9126,9 +9126,12 @@ void DaemonSettleSweep(void)
         if (ProtoDragOn())
             LogInfo("QGAPROTO,msg=DRAGLATCH,hwnd=0x%x,ev=stuck,armed=0",
                 (uint32_t)(ULONG_PTR)g_InputDragWindow);
+        HWND stuck = g_InputDragWindow;
         g_InputDragWindow = NULL;
         g_InputDragOriginValid = FALSE;
         DragAnnounceClear(); // the servo's history dies with the latch it belongs to
+        // The disarm stands in for the release that never came: it ends the press freeze the same way.
+        PwSettleOnRelease(stuck);
     }
 
     EnterCriticalSection(&g_csWatchedWindows);
