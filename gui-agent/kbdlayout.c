@@ -186,7 +186,7 @@ static void KlReadAndApply(qdb_handle_t h, char **last)
     *last = v;
 }
 
-// Watch thread, the work-area feed's shape (workarea.c WaWatchThread): read, watch, reconnect with a doubling backoff
+// Watch thread: read, watch, reconnect with a doubling backoff
 // if qubesdb-daemon goes away. Runs for the life of the process.
 static DWORD WINAPI KlWatchThread(PVOID param)
 {

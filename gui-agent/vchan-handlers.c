@@ -82,38 +82,6 @@ static DWORD InjectInput(IN INPUT* inputEvent, IN const char* what)
 #include "kbdlayout.h"
 #include "perf.h"
 
-// Protocol 1.9 proposal (DESIGN-workarea-propagation.md): daemon-sent work area.
-// Defined locally until the vendored qubes-gui-protocol.h carries it; a daemon
-// that never sends it costs nothing (the case is simply never dispatched).
-#ifndef MSG_WORKAREA
-#define QGA_MSG_WORKAREA 150
-struct qga_msg_workarea
-{
-    uint32_t x, y, width, height;
-    uint32_t frame_left, frame_right, frame_top, frame_bottom;
-};
-#else
-#define QGA_MSG_WORKAREA MSG_WORKAREA
-#define qga_msg_workarea msg_workarea
-#endif
-
-static DWORD HandleWorkarea(void)
-{
-    struct qga_msg_workarea m;
-    if (!VchanReceiveBuffer(g_Vchan, &m, sizeof(m), L"msg_workarea"))
-    {
-        LogError("VchanReceiveBuffer failed"); // KEEP-FATAL: vchan broken/EOF - case (a), see NEVEREXIT policy above
-        return ERROR_UNIDENTIFIED_ERROR;
-    }
-    LogInfo("dom0 workarea (%u,%u) %ux%u frame %u/%u/%u/%u",
-        m.x, m.y, m.width, m.height,
-        m.frame_left, m.frame_right, m.frame_top, m.frame_bottom);
-    WorkAreaSetDom0((int)m.x, (int)m.y, (int)m.width, (int)m.height,
-        (int)m.frame_left, (int)m.frame_right, (int)m.frame_top, (int)m.frame_bottom);
-    WorkAreaApply();
-    return ERROR_SUCCESS;
-}
-
 // tell helper service to simulate ctrl-alt-del
 static void SignalSASEvent(void)
 {
@@ -183,41 +151,6 @@ DWORD HandleXconf(void)
         LogDebug("no saved fullscreen height, using host's (%u)", xconf.h);
 
 end:
-    // A4CLAMP (A4/M2b-lite): the cached FullscreenWidth/Height can be the HOST
-    // screen size (saved while the window really was fullscreen). Applying it at
-    // boot makes gui-daemon's dom0 window fullscreen-sized, which the WM treats as
-    // maximized - wedging the window. Host-size modes are legitimate ONLY when the
-    // window is actually fullscreen, so clamp the boot size to the dom0 work-area
-    // maximize ceiling. HandleXconf runs BEFORE WorkAreaInit, so trigger one
-    // synchronous feed read first; if the feed is unavailable, do NOT fabricate a
-    // ceiling - keep the existing behavior unchanged.
-    {
-        int wax, way, waw, wah, wafl, wafr, waft, wafb;
-        BOOL haveCeiling = FALSE;
-
-        WorkAreaSyncReadDom0(); // result irrelevant: the accessor is the authority
-        if (WorkAreaGetDom0Raw(&wax, &way, &waw, &wah, &wafl, &wafr, &waft, &wafb))
-        {
-            int maxW = waw - wafl - wafr;
-            int maxH = wah - waft - wafb;
-            if (maxW > 0 && maxH > 0)
-            {
-                haveCeiling = TRUE;
-                if (fullscreenWidth > (DWORD)maxW || fullscreenHeight > (DWORD)maxH)
-                {
-                    DWORD clampedW = fullscreenWidth > (DWORD)maxW ? (DWORD)maxW : fullscreenWidth;
-                    DWORD clampedH = fullscreenHeight > (DWORD)maxH ? (DWORD)maxH : fullscreenHeight;
-                    LogInfo("A4CLAMP boot size %ux%u -> %ux%u (work-area ceiling)",
-                        fullscreenWidth, fullscreenHeight, clampedW, clampedH);
-                    fullscreenWidth = clampedW;
-                    fullscreenHeight = clampedH;
-                }
-            }
-        }
-        if (!haveCeiling)
-            LogDebug("A4CLAMP unavailable (no dom0 work area)");
-    }
-
     // NEVEREXIT (CONVERT, was fatal): a resolution we couldn't set is not a reason to
     // die - the vchan is fine and capture runs at whatever mode is current. This was
     // the one HandleXconf failure that killed the agent at connect time.
@@ -1077,6 +1010,24 @@ DWORD ProcessMotionEvent(IN HWND window, IN int mx, IN int my, IN BOOL isHint)
     return ERROR_SUCCESS;
 }
 
+// The configure answering a guest-side maximize handed to dom0 (main.c RequestDom0Maximize, docs/ADR-windows.md 18).
+// dom0's window manager has maximized - or unmaximized - its frame on the monitor the window is on, and this is the
+// client size it settled. The guest window is still maximized across the whole guest display: show it normal and
+// let the normal branch apply dom0's geometry. ShowWindowAsync and that branch's SWP_ASYNCWINDOWPOS move are both
+// posted to the app's own thread, in this order, so a hung app cannot stall this thread and the move lands after the
+// restore. Returns FALSE when no request is pending: the maximized branch then ignores the configure as before.
+// g_csWatchedWindows is held.
+static BOOL TakeDom0Maximize(IN WINDOW_DATA* data, IN HWND window, IN const struct msg_configure* cfg)
+{
+    if (!data->Dom0MaxPending)
+        return FALSE;
+    data->Dom0MaxPending = FALSE;
+    LogInfo("QGADOM0MAX 0x%x: dom0 answered with (%d,%d) %ux%u - shown normal at that geometry",
+        window, cfg->x, cfg->y, cfg->width, cfg->height);
+    ShowWindowAsync(window, SW_SHOWNOACTIVATE);
+    return TRUE;
+}
+
 static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
 {
     struct msg_configure configureMsg;
@@ -1121,6 +1072,8 @@ static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
             // Is a GUEST-NATIVE drag holding this window right now? Both the trace line and
             // the guard below need it, and it is the fact the inbound path never considered.
             const BOOL dragHeld = (window == g_InputDragWindow && g_InputDragOriginValid);
+            // This configure answers a maximize handed to dom0 (TakeDom0Maximize, below).
+            const BOOL dom0MaxAnswer = data->Dom0MaxPending && IsZoomed(window);
 
             // WHAT THE DAEMON JUST TOLD US, next to what we believe. `cx-tx` is the whole
             // story of the suspected defect: during a fast guest-native drag our own announce
@@ -1155,7 +1108,7 @@ static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
             {
                 LogVerbose("0x%x is minimized, ignoring", window);
             }
-            else if (IsZoomed(window))
+            else if (IsZoomed(window) && !TakeDom0Maximize(data, window, &configureMsg))
             {
                 // A maximized window is anchored by the guest WM: applying dom0 geometry
                 // via SetWindowPos either bounces (the window snaps back) or drags the
@@ -1329,8 +1282,9 @@ static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
                     // never placed by the window manager; a size-only change carries the guest's own origin.
                     // Measured 2026-11-21, win11r-sup, build-4.3.46.1425: the work area went (16,56) ->
                     // (16,31) -> (11,31) -> (5,31) while dom0 held the maximized window at y=56, and its last
-                    // 20 rows ran off dom0's 1440-row screen.
-                    if (!noMove && !data->IsOverrideRedirect &&
+                    // 20 rows ran off dom0's 1440-row screen. So a window dom0 holds maximized for us (ADR-windows 18)
+                    // is never a sample: its origin is the monitor's, not a placement margin.
+                    if (!noMove && !data->IsOverrideRedirect && !dom0MaxAnswer && !data->Dom0Maximized &&
                         !(configureMsg.x == data->CreateX && configureMsg.y == data->CreateY) &&
                         !(data->CfgSentValid && configureMsg.x == data->LastCfgX && configureMsg.y == data->LastCfgY))
                         WorkAreaNoteDaemonOrigin(configureMsg.x, configureMsg.y);
@@ -1710,6 +1664,21 @@ static DWORD HandleWindowFlags(IN HWND window)
 
     LogDebug("0x%x: set 0x%x, unset 0x%x", window, flagsMsg.flags_set, flagsMsg.flags_unset);
 
+    // dom0's FULLSCREEN ack: with fullscreen not allowed for the qube, gui-daemon acks the maximize it substituted for
+    // our request (RequestDom0Maximize) as FULLSCREEN set, and an unmaximize - ours or the user's on dom0's frame - as
+    // FULLSCREEN unset. Only recorded: nothing is maximized in the guest, dom0's configure carries the size.
+    if ((flagsMsg.flags_set | flagsMsg.flags_unset) & WINDOW_FLAG_FULLSCREEN)
+    {
+        EnterCriticalSection(&g_csWatchedWindows);
+        WINDOW_DATA* data = FindWindowByHandle(window);
+        if (data)
+        {
+            data->Dom0Maximized = (flagsMsg.flags_set & WINDOW_FLAG_FULLSCREEN) != 0;
+            LogInfo("QGADOM0MAX 0x%x: dom0 reports it %s", window, data->Dom0Maximized ? "maximized" : "unmaximized");
+        }
+        LeaveCriticalSection(&g_csWatchedWindows);
+    }
+
     if (flagsMsg.flags_unset & WINDOW_FLAG_MINIMIZE) // restore
     {
         EnterCriticalSection(&g_csWatchedWindows);
@@ -1838,9 +1807,6 @@ DWORD HandleServerData(BOOL replyToMessages, IN OUT struct _CAPTURE_CONTEXT* cap
         }
         PwRevokeTick();
         status = ERROR_SUCCESS;
-        break;
-    case QGA_MSG_WORKAREA:
-        status = HandleWorkarea();
         break;
 #pragma warning(pop)
     default:

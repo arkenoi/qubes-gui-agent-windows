@@ -12,9 +12,6 @@
 
 #include <log.h>
 #include <config.h>
-#include <qubesdb-client.h>
-
-#define QDB_WORKAREA_PATH "/qubes-workarea"
 
 // Minimum spacing of the WorkAreaEnsureApplied drift compare.
 #define WA_DRIFT_CHECK_MS 2000
@@ -24,20 +21,10 @@
 // it falls back to; see WorkAreaEnsureApplied.
 #define WA_LOST_FIGHT_TRIES 5
 #define WA_DRIFT_BACKOFF_MS 30000
-// qubesdb (re)connect backoff of the watch thread: doubles from MIN to MAX; a warning
-// on the first failure and every NAG_EVERY-th one after that. See WaWatchThread.
-#define WA_QDB_RETRY_MIN_MS 1000
-#define WA_QDB_RETRY_MAX_MS 30000
-#define WA_QDB_NAG_EVERY 10
 
 static CRITICAL_SECTION g_WaLock;
 static BOOL g_WaLockInit = FALSE; // g_WaLock initialized (see WorkAreaLockInit)
 static BOOL g_WaInitDone = FALSE; // full init: sources may be read, apply is allowed
-
-// dom0-provided values (qubesdb watcher or MSG_WORKAREA); dom0 root coordinates
-static BOOL g_WaDom0Valid = FALSE;
-static RECT g_WaDom0;          // work area
-static int  g_WaFrame[4];      // l, r, t, b
 
 // inference: smallest daemon-dictated window origin seen (WM placement reveals
 // panel + frame offsets); sanity-capped in WaCompute
@@ -80,27 +67,7 @@ static BOOL WaCompute(OUT RECT* out)
         }
     }
 
-    // 2. dom0-provided work area + frame extents
-    if (g_WaDom0Valid)
-    {
-        RECT usable = g_WaDom0;
-        if (usable.left < 0) usable.left = 0;
-        if (usable.top < 0) usable.top = 0;
-        if (usable.right > (LONG)g_ScreenWidth) usable.right = (LONG)g_ScreenWidth;
-        if (usable.bottom > (LONG)g_ScreenHeight) usable.bottom = (LONG)g_ScreenHeight;
-        RECT r = { usable.left + g_WaFrame[0], usable.top + g_WaFrame[2],
-                   usable.right - g_WaFrame[1], usable.bottom - g_WaFrame[3] };
-        if (WaRectSane(&r))
-        {
-            *out = r;
-            return TRUE;
-        }
-        LogWarning("dom0 workarea (%d,%d)-(%d,%d) f=%d/%d/%d/%d yields insane guest rect",
-            g_WaDom0.left, g_WaDom0.top, g_WaDom0.right, g_WaDom0.bottom,
-            g_WaFrame[0], g_WaFrame[1], g_WaFrame[2], g_WaFrame[3]);
-    }
-
-    // 3. inference from observed daemon window origins: treat the smallest seen
+    // 2. inference from observed daemon window origins: treat the smallest seen
     // origin as the top-left margin, mirror the left margin on the other sides
     if (g_WaInferX >= 0 && g_WaInferY >= 0)
     {
@@ -279,47 +246,6 @@ BOOL WorkAreaGetApplied(OUT RECT* applied)
     return !IsRectEmpty(applied);
 }
 
-void WorkAreaSetDom0(int x, int y, int w, int h, int fl, int fr, int ft, int fb)
-{
-    EnterCriticalSection(&g_WaLock);
-    g_WaDom0.left = x;
-    g_WaDom0.top = y;
-    g_WaDom0.right = x + w;
-    g_WaDom0.bottom = y + h;
-    g_WaFrame[0] = fl;
-    g_WaFrame[1] = fr;
-    g_WaFrame[2] = ft;
-    g_WaFrame[3] = fb;
-    g_WaDom0Valid = TRUE;
-    LeaveCriticalSection(&g_WaLock);
-
-    // The feed drives the published IDD mode set (maximize/tile sizes); keep it
-    // current. Registry-only on change - no reload, no blink (see resolution.c).
-    ResolutionRecomputeIddModeSet();
-}
-
-BOOL WorkAreaGetDom0Raw(int* x, int* y, int* w, int* h, int* fl, int* fr, int* ft, int* fb)
-{
-    if (!g_WaLockInit)
-        return FALSE;
-
-    EnterCriticalSection(&g_WaLock);
-    BOOL valid = g_WaDom0Valid;
-    if (valid)
-    {
-        *x = g_WaDom0.left;
-        *y = g_WaDom0.top;
-        *w = g_WaDom0.right - g_WaDom0.left;
-        *h = g_WaDom0.bottom - g_WaDom0.top;
-        *fl = g_WaFrame[0];
-        *fr = g_WaFrame[1];
-        *ft = g_WaFrame[2];
-        *fb = g_WaFrame[3];
-    }
-    LeaveCriticalSection(&g_WaLock);
-    return valid;
-}
-
 void WorkAreaNoteDaemonOrigin(int x, int y)
 {
     if (x <= 0 || y <= 0 || x > 100 || y > 200)
@@ -331,130 +257,6 @@ void WorkAreaNoteDaemonOrigin(int x, int y)
     LeaveCriticalSection(&g_WaLock);
     if (changed)
         WorkAreaApply();
-}
-
-static BOOL WaParseDom0Value(const char* v)
-{
-    int x, y, w, h, fl, fr, ft, fb;
-    if (sscanf_s(v, "%d %d %d %d %d %d %d %d",
-                 &x, &y, &w, &h, &fl, &fr, &ft, &fb) != 8)
-    {
-        LogWarning("unparsable %S value: '%S'", QDB_WORKAREA_PATH, v);
-        return FALSE;
-    }
-    WorkAreaSetDom0(x, y, w, h, fl, fr, ft, fb);
-    return TRUE;
-}
-
-// One read of /qubes-workarea -> WorkAreaSetDom0. Returns TRUE if a valid value
-// was read and stored.
-static BOOL WaReadDom0(qdb_handle_t h)
-{
-    unsigned len = 0;
-    char* v = qdb_read(h, QDB_WORKAREA_PATH, &len);
-    if (!v)
-        return FALSE;
-    BOOL ok = WaParseDom0Value(v);
-    free(v);
-    return ok;
-}
-
-// INIT'S qubesdb SESSION, kept for this feed (QUBESDBCONNECTPERREAD, main.c Init). The two synchronous reads at the
-// vchan connect (HandleXconf, then WorkAreaInit) read through it, and WorkAreaInit hands it to the watch thread as its
-// first connection, so the agent's start costs the daemon no closed session here (each close is a `QpsRead ... failed:
-// 109` WARNING; the protocol has no goodbye). Main thread only: Init, HandleXconf and WorkAreaInit all run there, before
-// the thread exists, and WorkAreaInit drops this copy before CreateThread - a sync read after that opens its own.
-static qdb_handle_t g_WaQdb = NULL;
-
-void WorkAreaAdoptQdb(qdb_handle_t h)
-{
-    g_WaQdb = h;
-}
-
-BOOL WorkAreaSyncReadDom0(void)
-{
-    if (!g_WaLockInit)
-        return FALSE; // WorkAreaSetDom0 takes g_WaLock; too early to read
-
-    if (g_WaQdb)
-        return WaReadDom0(g_WaQdb);
-    qdb_handle_t h = qdb_open(NULL);
-    if (!h)
-        return FALSE;
-    BOOL ok = WaReadDom0(h);
-    qdb_close(h);
-    return ok;
-}
-
-// Watch thread: deliver /qubes-workarea (written by the dom0 watcher script)
-// and its changes. The value survives dom0 panel/monitor hotplug because the
-// watcher re-writes on _NET_WORKAREA changes. Reconnects if qubesdb-daemon
-// restarts. Runs for the life of the process.
-static DWORD WINAPI WaWatchThread(PVOID param)
-{
-    // The first connection is Init's session when WorkAreaInit had it (g_WaQdb above); every reconnect opens its own.
-    qdb_handle_t adopted = (qdb_handle_t)param;
-    // qubesdb already answered in Init() (GetGuiDomainId is fatal without it), so a
-    // failed open here is the daemon having GONE, not "not up yet". It used to be a
-    // silent flat Sleep(30000): a daemon that never came back was indistinguishable
-    // from one restarting, and a restart cost up to 30 s of stale dom0 work area.
-    // Doubling backoff (1 s .. 30 s) makes a short restart cheap; the warning on the
-    // first failure and every WA_QDB_NAG_EVERY-th one keeps a permanently absent
-    // daemon visible without flooding the log.
-    DWORD retryMs = WA_QDB_RETRY_MIN_MS;
-    unsigned failures = 0;
-    for (;;)
-    {
-        qdb_handle_t h = adopted ? adopted : qdb_open(NULL);
-        adopted = NULL;
-        if (!h)
-        {
-            failures++;
-            if (failures == 1 || (failures % WA_QDB_NAG_EVERY) == 0)
-                // ADR-supervision 7: same feed, the open side. Jev degrade_when_going_down 0.80.
-                LogWarningUnlessGoingDown(FALSE, "qdb_open failed (%u consecutive), dom0 work area feed unavailable; retrying in %u ms",
-                    failures, (unsigned)retryMs);
-            Sleep(retryMs);
-            retryMs = retryMs * 2 > WA_QDB_RETRY_MAX_MS ? WA_QDB_RETRY_MAX_MS : retryMs * 2;
-            continue;
-        }
-        if (failures)
-            LogInfo("qubesdb connection re-established after %u failed attempts", failures);
-        failures = 0;
-        DWORD connectedAt = GetTickCount();
-
-        if (WaReadDom0(h))
-            WorkAreaApply();
-
-        if (qdb_watch(h, QDB_WORKAREA_PATH))
-        {
-            char* ev;
-            while ((ev = qdb_read_watch(h)) != NULL)
-            {
-                free(ev);
-                if (WaReadDom0(h))
-                    WorkAreaApply();
-            }
-        }
-        else
-        {
-            LogWarning("qdb_watch(%S) failed - work-area changes will not be delivered until reconnect", QDB_WORKAREA_PATH);
-        }
-
-        qdb_close(h);
-        // The backoff resets to MIN only after a connection that HELD for a while; a
-        // daemon that accepts and immediately drops (or refuses the watch) would
-        // otherwise spin this loop and its warnings at 1 s instead of the old 30 s.
-        if (GetTickCount() - connectedAt >= WA_QDB_RETRY_MAX_MS)
-            retryMs = WA_QDB_RETRY_MIN_MS;
-        else
-            retryMs = retryMs * 2 > WA_QDB_RETRY_MAX_MS ? WA_QDB_RETRY_MAX_MS : retryMs * 2;
-        // Warning, not debug: the daemon was serving and stopped - that is a failure of
-        // a working component, not a routine event.
-        // ADR-supervision 7: at a going-down qubesdb is gone because the qube is. Jev 0.75.
-        LogWarningUnlessGoingDown(FALSE, "qubesdb connection lost, reconnecting in %u ms", (unsigned)retryMs);
-        Sleep(retryMs);
-    }
 }
 
 // Broadcast listener: Windows notifies work-area/display changes with
@@ -645,22 +447,4 @@ void WorkAreaInit(void)
         return;
     WorkAreaLockInit(); // no-op when Init() already ran it (the normal path)
     g_WaInitDone = TRUE;
-
-    // One synchronous read of the dom0 feed before the watch thread exists:
-    // consumers that run right after this in the connect sequence (WorkAreaApply,
-    // the M6 boot mode-set publish) must not race the thread's first read.
-    // Failure is fine - the thread retries for the life of the process.
-    WorkAreaSyncReadDom0(); // apply happens in the connect sequence right after
-
-    // Init's session goes to the thread; this copy is dropped first, so no later sync read shares it.
-    qdb_handle_t handOver = g_WaQdb;
-    g_WaQdb = NULL;
-    HANDLE t = CreateThread(NULL, 0, WaWatchThread, (PVOID)handOver, 0, NULL);
-    if (t)
-        CloseHandle(t); // fire-and-forget; lives until process exit
-    else
-    {
-        win_perror("CreateThread(WaWatchThread)");
-        qdb_close(handOver);    // no-op on NULL
-    }
 }

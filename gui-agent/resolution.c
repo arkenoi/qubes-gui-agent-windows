@@ -910,8 +910,7 @@ static BOOL IsExactModeAvailable(IN ULONG width, IN ULONG height)
 
 // ---- M6: computed IDD mode set ---------------------------------------------
 // The registry mode list is a computed SET, not just the single requested entry,
-// so the user's habitual sizes (maximize, tile-half - both derived from the dom0
-// work-area feed, never fabricated from inference) are already offered and switch
+// so the user's recent sizes (the M7 LRU) are already offered and switch
 // with replug=0. In WINDOWED (non-seamless) use host-screen sizes are
 // deliberately NOT added by the builder: they may only enter through the target
 // slot as an actual dom0 request. Seamless mode is the one exception (entry a1
@@ -927,9 +926,7 @@ static DWORD g_IddModeSetLastCch;             // WCHARs incl. final terminator; 
 
 // Append WxH if valid, in bounds and not already present. Returns TRUE if the
 // size is IN the set after the call (freshly added or already there), FALSE if
-// it was rejected as invalid or the set is full - callers that must not point at
-// an unpublished mode (the snap candidates) depend on that distinction, which
-// only became reachable once the M7 LRU started competing for the 8 slots.
+// it was rejected as invalid or the set is full.
 static BOOL IddModeSetAdd(IN OUT IDD_MODE* modes, IN OUT DWORD* count, IN LONG w, IN LONG h)
 {
     if (w <= 0 || h <= 0 || !IS_RESOLUTION_VALID((ULONG)w, (ULONG)h))
@@ -999,14 +996,6 @@ static void RecentSizeNote(IN ULONG w, IN ULONG h)
 // lru = how many of the 8 slots the M7 recent-size LRU contributed); callers
 // log it when they actually write. Returns the multi-sz length in WCHARs
 // (including both terminators), 0 on failure.
-// Habitual-size snap candidates (work-area-derived entries of the published
-// set ONLY - never the previous target, so small deliberate adjustments are
-// not undone). User rule 2026-08-05: a dom0 request within 15 px of one of
-// these snaps to it (blink-free, since it is published).
-static ULONG g_SnapCandidates[4][2];
-static DWORD g_SnapCandidateCount;
-#define HABITUAL_SNAP_PX 15
-
 static DWORD BuildIddModeSet(IN ULONG targetW, IN ULONG targetH,
     OUT WCHAR* multiSz, IN DWORD cchMax, OUT WCHAR* desc, IN DWORD cchDesc)
 {
@@ -1024,9 +1013,7 @@ static DWORD BuildIddModeSet(IN ULONG targetW, IN ULONG targetH,
     // capture failed behind it). This is consistent with the user's rule that
     // host-size modes appear only when the window is effectively fullscreen:
     // in seamless the whole host screen IS the window. Placed right after the
-    // target so the 8-entry cap can never drop it, and deliberately NOT a snap
-    // candidate - snapping a windowed resize toward the host size is exactly
-    // what the user forbade.
+    // target so the 8-entry cap can never drop it.
     if (g_SeamlessMode && IS_RESOLUTION_VALID(g_HostScreenWidth, g_HostScreenHeight))
     {
         if (IddModeSetAdd(modes, &count, (LONG)g_HostScreenWidth, (LONG)g_HostScreenHeight))
@@ -1049,48 +1036,6 @@ static DWORD BuildIddModeSet(IN ULONG targetW, IN ULONG targetH,
     }
     ReleaseSRWLockShared(&g_RecentLock);
 
-    // b+c. habitual sizes from the dom0 work-area feed. Frame extents are
-    // WINDOW-STATE-DEPENDENT: this WM hides borders when maximized (measured:
-    // real maximized client = waW x (waH - title) while normal windows carry
-    // 5/5/25/5) - so publish BOTH variants of maximize and tile-half; dedupe
-    // collapses them when extents are zero anyway. These entries double as the
-    // snap candidates (user rule: requests within 15 px of a habitual size
-    // snap to it - see SetVideoModeExact).
-    int x, y, w, h, fl, fr, ft, fb;
-    g_SnapCandidateCount = 0;
-    if (WorkAreaGetDom0Raw(&x, &y, &w, &h, &fl, &fr, &ft, &fb))
-    {
-        LONG cand[4][2] = {
-            { w,           h - ft },           // maximize, borderless-maximized WM
-            { w - fl - fr, h - ft - fb },      // maximize, bordered
-            { w / 2,           h - ft },       // tile half, borderless
-            { w / 2 - fl - fr, h - ft - fb },  // tile half, bordered
-        };
-        for (int i = 0; i < 4; i++)
-        {
-            // A snap candidate MUST be in the published set - snapping to a mode
-            // the driver does not offer would cost a replug, the exact opposite
-            // of the snap's purpose. With the M7 LRU competing for the 8 slots a
-            // habitual size can now be squeezed out, so record only what was
-            // actually published.
-            BOOL published = IddModeSetAdd(modes, &count, cand[i][0], cand[i][1]);
-            // Snap targets are the BORDERED variants only (odd indices): a
-            // maximize gesture emits the borderless size EXACTLY (measured) and
-            // needs no snap, while any window close-but-not-equal is a normal
-            // bordered window - snapping it to a borderless height overflows
-            // the work area and pushes the bottom border off-screen (measured:
-            // taskbar at the last screen row, border invisible).
-            if ((i % 2) == 1 && published &&
-                g_SnapCandidateCount < RTL_NUMBER_OF(g_SnapCandidates) &&
-                IS_RESOLUTION_VALID((ULONG)cand[i][0], (ULONG)cand[i][1]))
-            {
-                g_SnapCandidates[g_SnapCandidateCount][0] = (ULONG)cand[i][0];
-                g_SnapCandidates[g_SnapCandidateCount][1] = (ULONG)cand[i][1];
-                g_SnapCandidateCount++;
-            }
-        }
-    }
-
     // d. safety-net fallback
     IddModeSetAdd(modes, &count, 1024, 768);
 
@@ -1110,21 +1055,6 @@ static DWORD BuildIddModeSet(IN ULONG targetW, IN ULONG targetH,
     multiSz[used++] = L'\0'; // multi-sz double terminator
 
     StringCchPrintf(desc, cchDesc, L"n=%lu target=%lux%lu lru=%lu", count, targetW, targetH, lru);
-    WCHAR item[48];
-    if (g_SnapCandidateCount >= 2)
-    {
-        StringCchPrintf(item, RTL_NUMBER_OF(item), L" max=%lux%lu/%lux%lu",
-            g_SnapCandidates[0][0], g_SnapCandidates[0][1],
-            g_SnapCandidates[1][0], g_SnapCandidates[1][1]);
-        StringCchCat(desc, cchDesc, item);
-    }
-    if (g_SnapCandidateCount >= 4)
-    {
-        StringCchPrintf(item, RTL_NUMBER_OF(item), L" half=%lux%lu/%lux%lu",
-            g_SnapCandidates[2][0], g_SnapCandidates[2][1],
-            g_SnapCandidates[3][0], g_SnapCandidates[3][1]);
-        StringCchCat(desc, cchDesc, item);
-    }
 
     return used;
 }
@@ -1232,8 +1162,8 @@ static BOOL QiddReloadModes(void)
 //
 // The wait happens ONLY on the obtain path in SetVideoModeExact, INSIDE the
 // branch that has already established that the requested mode is not offered and
-// a reload is therefore unavoidable. Every replug=0 route (RESNOOP, the habitual
-// snap onto a published size, an LRU/published size that IsExactModeAvailable
+// a reload is therefore unavoidable. Every replug=0 route (RESNOOP,
+// an LRU/published size that IsExactModeAvailable
 // accepts) returns or falls through without ever reaching this call, so nothing
 // that would not have replugged anyway can be delayed by it.
 //
@@ -1349,10 +1279,9 @@ static BOOL QiddInterfacePresent(void)
 }
 
 // One-shot startup publish: arm the driver's mode list with the full computed set
-// and make it live with a single reload, so the habitual sizes switch blink-free
+// and make it live with a single reload, so the recent sizes switch blink-free
 // from first use. Called from the connect sequence after HandleXconf/SetVideoMode
-// and WorkAreaInit/WorkAreaApply, i.e. when g_Screen* is final and the dom0
-// work-area feed (if any) has been read. Every failure is non-fatal (NEVEREXIT):
+// and WorkAreaInit/WorkAreaApply, i.e. when g_Screen* is final. Every failure is non-fatal (NEVEREXIT):
 // log and continue - the exact-obtain path still works without it.
 void ResolutionPublishBootModeSet(void)
 {
@@ -1405,10 +1334,9 @@ void ResolutionPublishBootModeSet(void)
         g_ScreenWidth, g_ScreenHeight);
 }
 
-// Recompute the published set when the dom0 work-area feed changes (called from
-// WorkAreaSetDom0, i.e. the qubesdb watcher and MSG_WORKAREA paths). Registry
-// rewrite ONLY, and only on an actual change - no reload: a dom0 panel move must
-// not blink the screen; the next natural obtain makes the new set live.
+// Recompute the published set when seamless mode changes (called from SetSeamlessMode). Registry
+// rewrite ONLY, and only on an actual change - no reload: it must not blink the
+// screen; the next natural obtain makes the new set live.
 void ResolutionRecomputeIddModeSet(void)
 {
     // Target slot = the currently applied screen size (the last dom0 request that
@@ -1574,12 +1502,7 @@ static BOOL IsEchoSuspect(IN ULONG width, IN ULONG height)
     return FALSE;
 }
 
-// allowSnap: apply the 15-px habitual-size snap below. TRUE for dom0 window
-// follows (its whole point), FALSE for the seamless force - that one must land
-// on the host size EXACTLY, and a work-area-derived habitual size can sit within
-// 15 px of it (thin dom0 panel), which would silently mis-size the seamless
-// desktop.
-static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height, IN BOOL allowSnap)
+static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height)
 {
     if (!IS_RESOLUTION_VALID(width, height))
     {
@@ -1630,35 +1553,9 @@ static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height, IN BOOL allowSna
         }
     }
 
-    // Habitual-size snap (user rule): a request within 15 px of a published
-    // work-area-derived mode takes that mode - blink-free and intentional; the
-    // daemon then nudges the window to match (sanctioned resize-to-viewport,
-    // bounded by 15 px and only toward tiles/maximize).
-    for (DWORD i = 0; allowSnap && i < g_SnapCandidateCount; i++)
-    {
-        LONG dw = (LONG)width - (LONG)g_SnapCandidates[i][0];
-        LONG dh = (LONG)height - (LONG)g_SnapCandidates[i][1];
-        if (dw > -HABITUAL_SNAP_PX && dw < HABITUAL_SNAP_PX &&
-            dh > -HABITUAL_SNAP_PX && dh < HABITUAL_SNAP_PX &&
-            (dw != 0 || dh != 0))
-        {
-            LogInfo("RESSNAP15 %lux%lu -> %lux%lu (habitual size within %d px)",
-                width, height, g_SnapCandidates[i][0], g_SnapCandidates[i][1],
-                HABITUAL_SNAP_PX);
-            width = g_SnapCandidates[i][0];
-            height = g_SnapCandidates[i][1];
-            if (width == g_ScreenWidth && height == g_ScreenHeight)
-            {
-                LogInfo("RESNOOP %lux%lu (post-snap)", width, height);
-                return ERROR_SUCCESS;
-            }
-            break;
-        }
-    }
-
     // Decide ONCE whether this apply needs a reload, BEFORE anything is armed.
     // Everything the driver already offers - the target of the last obtain, the
-    // M7 LRU entries, the habitual sizes - answers TRUE here and takes the
+    // M7 LRU entries - answers TRUE here and takes the
     // replug=0 route below without ever touching the rate limiter.
     // This block deliberately precedes the in-flight/target arming: while the
     // limiter waits, the desktop is still at the PREVIOUS target and must keep
@@ -1957,7 +1854,7 @@ ULONG SetVideoMode(IN ULONG width, IN ULONG height, IN const WCHAR* source)
     // dom0-sourced requests must never be snapped to a different mode:
     // exact size or keep the current one (see SetVideoModeExact)
     if (source && 0 == wcscmp(source, L"dom0"))
-        return SetVideoModeExact(width, height, TRUE);
+        return SetVideoModeExact(width, height);
 
     // Seamless needs the HOST size EXACTLY (the framebuffer the daemon composits
     // from is host-sized). On an IDD-backed desktop the offered modes are the
@@ -1971,7 +1868,7 @@ ULONG SetVideoMode(IN ULONG width, IN ULONG height, IN const WCHAR* source)
     // present: on a fixed-mode adapter the legacy snap is still the better
     // answer, and stock behaviour must not change.
     if (source && 0 == wcscmp(source, L"seamless-force") && QiddInterfacePresent())
-        return SetVideoModeExact(width, height, FALSE); // never snapped
+        return SetVideoModeExact(width, height);
 
     // EVERY OTHER SOURCE TOO, whenever the Qubes IDD is the display: its mode list is ours to
     // extend, so "the driver does not offer this size" is not a reason to downgrade the desktop,
@@ -1991,8 +1888,6 @@ ULONG SetVideoMode(IN ULONG width, IN ULONG height, IN const WCHAR* source)
     // (forum 42717 post 54). SetVideoModeExact instead publishes the REQUEST, reloads the driver
     // and waits for the mode, all under the same replug rate limiter.
     //
-    // allowSnap stays TRUE here, matching the dom0 path: the habitual +-15 px snap to a work-area
-    // size is wanted, it is only the "nearest mode from a stale list" downgrade that is not.
     // A guest with no Qubes IDD still takes the legacy path below - a fixed-mode adapter cannot be
     // taught new modes, and stock behaviour there must not change.
     //   HKLM\SOFTWARE\QubesIDD!ModeSnapFaultInject = 1 forces the legacy fall-through even with
@@ -2007,7 +1902,7 @@ ULONG SetVideoMode(IN ULONG width, IN ULONG height, IN const WCHAR* source)
         snapFault = 0;
 
     if (QiddInterfacePresent() && !snapFault)
-        return SetVideoModeExact(width, height, TRUE);
+        return SetVideoModeExact(width, height);
 
     if (snapFault)
         // A size the driver does not offer yet is downgraded and the downgrade published (RESSNAP ... SNAPPED, M6SET).

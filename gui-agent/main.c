@@ -8375,8 +8375,36 @@ static BOOL RestoreWindowOpenedMaximized(IN const WINDOW_DATA* entry)
     return TRUE;
 }
 
+// DOM0 DOES THE MAXIMIZE (docs/ADR-windows.md 18). Windows maximizes into its one display, the size of the whole dom0
+// screen, so on a multi-monitor dom0 a guest-side maximize spans every monitor (GitHub issue 9). dom0's window manager
+// knows the monitors, its panels and its frame: the request goes to it as the protocol's WINDOW_FLAG_FULLSCREEN, which
+// gui-daemon substitutes with _NET_WM_STATE_MAXIMIZED_VERT|HORZ when fullscreen is not allowed for the qube - the
+// default (xside.c handle_window_flags) - and acks back as FULLSCREEN. dom0's configure then lands in HandleConfigure,
+// which restores the window in the guest and applies dom0's size (TakeDom0Maximize). A second guest-side maximize while
+// dom0 holds it maximized asks for the unmaximize, so the guest's own button toggles. With gui-allow-fullscreen set on
+// the qube, dom0 makes it fullscreen on that monitor instead: dom0's per-qube choice.
+// Called from UpdateWindowData with g_csWatchedWindows held, like the minimize flag beside it.
+static void RequestDom0Maximize(IN WINDOW_DATA* entry)
+{
+    if (!g_SeamlessMode || entry->IsOverrideRedirect || entry->Synthesized || !entry->IsVisible ||
+        entry->IsIconic || !entry->CreateSent || entry->DeletePending || entry->RecreatePending ||
+        (entry->Style & WS_CHILD) || ShellSurfaceKind(entry) != ShellSurfaceNone)
+        return;
+    // Captioned windows only - WS_CAPTION, or the caption seamless mode stripped. A borderless window filling the
+    // screen stays under the Mode 2 gate (ADR-windows 2), untouched by this.
+    if ((entry->Style & WS_CAPTION) != WS_CAPTION && !entry->CaptionWasStripped)
+        return;
+    const BOOL set = !entry->Dom0Maximized;
+    LogInfo("QGADOM0MAX 0x%x: maximized in the guest at (%d,%d) %ux%u - asking dom0 to %s it",
+        entry->Handle, entry->X, entry->Y, entry->Width, entry->Height, set ? "maximize" : "unmaximize");
+    if (SendWindowFlags(entry->Handle, set ? WINDOW_FLAG_FULLSCREEN : 0, set ? 0 : WINDOW_FLAG_FULLSCREEN)
+        == ERROR_SUCCESS)
+        entry->Dom0MaxPending = TRUE;
+}
+
 ULONG AddWindow(IN WINDOW_DATA* entry)
 {
+    entry->WasZoomed = (entry->Style & WS_MAXIMIZE) != 0;   // adopted maximized: left as it is (ADR-windows 17 point 4)
     ULONG status = ERROR_SUCCESS;
     LogVerbose("start, handle 0x%x, visible %d, iconic %d", entry->Handle, entry->IsVisible, entry->IsIconic);
     InsertTailList(&g_WatchedWindowsList, &entry->ListEntry);
@@ -8759,6 +8787,8 @@ static ULONG SendWindowConfigureIfChanged(IN OUT WINDOW_DATA* entry)
 
     if (entry->Synthesized)
         return ERROR_SUCCESS; // never announced; see main.h
+    if (entry->Dom0MaxPending)
+        return ERROR_SUCCESS; // the guest's own maximized geometry spans every dom0 monitor; dom0's answer sets it (ADR-windows 18)
     int annX, annY; CfgAnnounceOrigin(entry, &annX, &annY);
     if (entry->CfgSentValid &&
         entry->LastCfgX == annX && entry->LastCfgY == annY &&
@@ -8936,6 +8966,13 @@ void ApplyPendingDaemonMove(IN OUT WINDOW_DATA* entry)
         LogDebug("0x%x: daemon move refused for a shell surface (slice anchor)", entry->Handle);
         return;
     }
+
+    // Still maximized in the guest: the restore TakeDom0Maximize posted has not landed (ADR-windows 18). Posting now would
+    // measure the frame delta on the maximized window, and the restore landing first would read as the post being taken,
+    // so the window's pre-maximize rect would be announced. Kept pending - which holds announces (DaemonGeometryUnsettled)
+    // - until a pass finds the window normal.
+    if (IsZoomed(entry->Handle))
+        return;
 
     DWORD now = GetTickCount();
 
@@ -11872,6 +11909,17 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
             }
         }
         windowData->IsIconic = FALSE;
+    }
+
+    // A maximize made inside the guest is handed to dom0 (docs/ADR-windows.md 18). Only the transition counts, and
+    // the minimized branch above never reaches here, so a window restored to its maximized state is not re-asked.
+    {
+        const BOOL zoomed = (data.Style & WS_MAXIMIZE) != 0;
+        if (zoomed && !windowData->WasZoomed)
+            RequestDom0Maximize(windowData);
+        else if (!zoomed)
+            windowData->Dom0MaxPending = FALSE;   // restored in the guest before dom0 answered: announced as before
+        windowData->WasZoomed = zoomed;
     }
 
     // coords
@@ -18497,8 +18545,8 @@ static ULONG WINAPI WatchForEvents(void)
                 KbdLayoutInit();
 
                 // M6: arm the IDD's mode list with the computed set (target +
-                // maximize/tile-half) once per process, before capture starts, so
-                // the habitual sizes later switch with replug=0. Non-fatal.
+                // recent sizes) once per process, before capture starts, so
+                // they later switch with replug=0. Non-fatal.
                 ResolutionPublishBootModeSet();
 
                 status = StartFrameProcessingWithRetry(newFrameEvent, captureErrorEvent, &capture);
@@ -19223,13 +19271,9 @@ static ULONG Init(void)
     }
 
     // ONE qubesdb SESSION FOR THE AGENT'S WHOLE START (QUBESDBCONNECTPERREAD): PerfInit's reads, every dom0 service gate
-    // and GetDomainName/GetGuiDomainId below, then the work-area feed - its two synchronous reads at the vchan connect
-    // and its watch thread, which keeps it (WorkAreaAdoptQdb). The protocol has no goodbye, so every closed session
-    // costs the daemon a `QpsRead ... failed: 109` WARNING (perf.c). Measured on 4.3.47.1459 (daemon LogLevel 5, pids
-    // from its pipe names): gui-agent opened 5 sessions in 0.82 s at start - PerfInit, the gates, two
-    // WorkAreaSyncReadDom0, the watch thread - and closed 4. Init, HandleXconf and WorkAreaInit run on this thread in
-    // that order, and a reconnect is a new process (QGA_EXIT_RECONNECT), so the session is never used by two threads at
-    // once. An open failure is what it was for the gates: loud, and Init fails so the watchdog respawns into a readable
+    // and GetDomainName/GetGuiDomainId below. The protocol has no goodbye, so every closed session costs the daemon a
+    // `QpsRead ... failed: 109` WARNING (perf.c); measured on 4.3.47.1459, gui-agent opened 5 sessions at start and
+    // closed 4. Only this thread uses it. An open failure is what it was for the gates: loud, and Init fails so the watchdog respawns into a readable
     // qubesdb - the agent could not survive past GetGuiDomainId without one.
     qdb_handle_t initQdb = qdb_open(NULL);
     if (!initQdb)
@@ -19593,7 +19637,7 @@ static ULONG Init(void)
     // below, inside this same single-threaded Init. Three sessions where one does, and each close
     // costs the daemon a WARNING it has no protocol way to avoid (owner, 2026-10-24: "reuse the
     // connection whenever possible"). The session now lives until the last reader, which closes it
-    // or hands it to the work-area feed, on every path: no `return` or `goto` exists between here and
+    // on failure and leaves it open on success, on every path: no `return` or `goto` exists between here and
     // that point (the suite that asserted it, lifecycle-selftest.sh, was dropped in 9366f5f4; nothing
     // enforces it now), and the five gate-read failure arms above close it themselves before returning.
 
@@ -19690,14 +19734,13 @@ static ULONG Init(void)
     }
 
     status = GetGuiDomainId(initQdb, &g_GuiDomainId);
-    // Init's last reader. On failure the agent exits, so the session is closed here; on success it is NOT closed: the
-    // work-area feed keeps it for its synchronous reads at the vchan connect and then its watch thread.
+    // Init's last reader. On failure the agent exits, so the session is closed here; on success it is left open for the
+    // process's life: the protocol has no goodbye, and a close costs the daemon a `QpsRead ... failed: 109` WARNING.
     if (status != ERROR_SUCCESS)
+    {
         qdb_close(initQdb);
-    else
-        WorkAreaAdoptQdb(initQdb);
-    if (status != ERROR_SUCCESS)
         return status;
+    }
 
     LogInfo("Fullscreen desktop name: %S", g_DomainName);
 
