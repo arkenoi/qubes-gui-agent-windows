@@ -1010,24 +1010,6 @@ DWORD ProcessMotionEvent(IN HWND window, IN int mx, IN int my, IN BOOL isHint)
     return ERROR_SUCCESS;
 }
 
-// The configure answering a guest-side maximize handed to dom0 (main.c RequestDom0Maximize, docs/ADR-windows.md 18).
-// dom0's window manager has maximized - or unmaximized - its frame on the monitor the window is on, and this is the
-// client size it settled. The guest window is still maximized across the whole guest display: show it normal and
-// let the normal branch apply dom0's geometry. ShowWindowAsync and that branch's SWP_ASYNCWINDOWPOS move are both
-// posted to the app's own thread, in this order, so a hung app cannot stall this thread and the move lands after the
-// restore. Returns FALSE when no request is pending: the maximized branch then ignores the configure as before.
-// g_csWatchedWindows is held.
-static BOOL TakeDom0Maximize(IN WINDOW_DATA* data, IN HWND window, IN const struct msg_configure* cfg)
-{
-    if (!data->Dom0MaxPending)
-        return FALSE;
-    data->Dom0MaxPending = FALSE;
-    LogInfo("QGADOM0MAX 0x%x: dom0 answered with (%d,%d) %ux%u - shown normal at that geometry",
-        window, cfg->x, cfg->y, cfg->width, cfg->height);
-    ShowWindowAsync(window, SW_SHOWNOACTIVATE);
-    return TRUE;
-}
-
 static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
 {
     struct msg_configure configureMsg;
@@ -1072,8 +1054,6 @@ static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
             // Is a GUEST-NATIVE drag holding this window right now? Both the trace line and
             // the guard below need it, and it is the fact the inbound path never considered.
             const BOOL dragHeld = (window == g_InputDragWindow && g_InputDragOriginValid);
-            // This configure answers a maximize handed to dom0 (TakeDom0Maximize, below).
-            const BOOL dom0MaxAnswer = data->Dom0MaxPending && IsZoomed(window);
 
             // WHAT THE DAEMON JUST TOLD US, next to what we believe. `cx-tx` is the whole
             // story of the suspected defect: during a fast guest-native drag our own announce
@@ -1108,7 +1088,7 @@ static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
             {
                 LogVerbose("0x%x is minimized, ignoring", window);
             }
-            else if (IsZoomed(window) && !TakeDom0Maximize(data, window, &configureMsg))
+            else if (IsZoomed(window))
             {
                 // A maximized window is anchored by the guest WM: applying dom0 geometry
                 // via SetWindowPos either bounces (the window snaps back) or drags the
@@ -1184,14 +1164,6 @@ static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
             {
                 BOOL noMove = (data->X == configureMsg.x && data->Y == configureMsg.y);
                 BOOL noSize = (data->Width == configureMsg.width && data->Height == configureMsg.height);
-                // dom0's answer to a maximize handed over (ADR-windows 18) is always applied: the window was shown normal
-                // above, so a fullscreen answer equal to the zoomed rect it held is still a change in the guest. With
-                // noSize FALSE the restart-placement block below takes its !noSize path and leaves this configure alone.
-                if (dom0MaxAnswer)
-                {
-                    noMove = FALSE;
-                    noSize = FALSE;
-                }
                 // RESTART PLACEMENT (P3; owner 2026-10-01: "try a cheap fix and drop it if it is complicated"; Jev 0.84). A
                 // window a bulk pass re-created (agent restart, seamless re-entry) already sat where the previous agent had
                 // synced it with dom0; dom0's WM put its FRAME at that position and so the client one frame-size down-right
@@ -1290,9 +1262,8 @@ static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
                     // never placed by the window manager; a size-only change carries the guest's own origin.
                     // Measured 2026-11-21, win11r-sup, build-4.3.46.1425: the work area went (16,56) ->
                     // (16,31) -> (11,31) -> (5,31) while dom0 held the maximized window at y=56, and its last
-                    // 20 rows ran off dom0's 1440-row screen. So a window dom0 holds maximized for us (ADR-windows 18)
-                    // is never a sample: its origin is the monitor's, not a placement margin.
-                    if (!noMove && !data->IsOverrideRedirect && !dom0MaxAnswer && !data->Dom0Maximized &&
+                    // 20 rows ran off dom0's 1440-row screen.
+                    if (!noMove && !data->IsOverrideRedirect &&
                         !(configureMsg.x == data->CreateX && configureMsg.y == data->CreateY) &&
                         !(data->CfgSentValid && configureMsg.x == data->LastCfgX && configureMsg.y == data->LastCfgY))
                         WorkAreaNoteDaemonOrigin(configureMsg.x, configureMsg.y);
@@ -1671,21 +1642,6 @@ static DWORD HandleWindowFlags(IN HWND window)
     }
 
     LogDebug("0x%x: set 0x%x, unset 0x%x", window, flagsMsg.flags_set, flagsMsg.flags_unset);
-
-    // dom0's FULLSCREEN ack: with fullscreen not allowed for the qube, gui-daemon acks the maximize it substituted for
-    // our request (RequestDom0Maximize) as FULLSCREEN set, and an unmaximize - ours or the user's on dom0's frame - as
-    // FULLSCREEN unset. Only recorded: nothing is maximized in the guest, dom0's configure carries the size.
-    if ((flagsMsg.flags_set | flagsMsg.flags_unset) & WINDOW_FLAG_FULLSCREEN)
-    {
-        EnterCriticalSection(&g_csWatchedWindows);
-        WINDOW_DATA* data = FindWindowByHandle(window);
-        if (data)
-        {
-            data->Dom0Maximized = (flagsMsg.flags_set & WINDOW_FLAG_FULLSCREEN) != 0;
-            LogInfo("QGADOM0MAX 0x%x: dom0 reports it %S", window, data->Dom0Maximized ? "maximized" : "unmaximized");
-        }
-        LeaveCriticalSection(&g_csWatchedWindows);
-    }
 
     if (flagsMsg.flags_unset & WINDOW_FLAG_MINIMIZE) // restore
     {

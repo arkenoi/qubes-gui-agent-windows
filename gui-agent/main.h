@@ -383,15 +383,6 @@ typedef struct _WINDOW_DATA
     DWORD DaemonMaxW;
     DWORD DaemonMaxH;
 
-    // DOM0 DOES THE MAXIMIZE (docs/ADR-windows.md 18; owner, ADR 17: «let dom0 do the maximize if needed, it is none
-    // of guest business»). A maximize made inside the guest - its own button, a title double-click, Win+Up - spans
-    // every dom0 monitor, because the guest has one display the size of the whole dom0 screen (GitHub issue 9). It
-    // is handed to dom0 instead: WasZoomed is the WS_MAXIMIZE state the last pass saw (seeded at AddWindow, so a
-    // window adopted maximized is left as it is); Dom0Maximized is dom0's FULLSCREEN ack (the daemon's maximize
-    // stand-in); Dom0MaxPending is a request sent whose answering configure has not arrived.
-    BOOL WasZoomed;
-    BOOL Dom0Maximized;
-    BOOL Dom0MaxPending;
 
     // A popup-state flip re-creates the window in dom0 (UpdateWindowData): managed -> override-redirect always, and
     // override-redirect -> managed when the window also moves. RecreatePending: DESTROY went out and dom0 has no

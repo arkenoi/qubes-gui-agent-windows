@@ -8367,36 +8367,13 @@ static BOOL RestoreWindowOpenedMaximized(IN const WINDOW_DATA* entry)
     return TRUE;
 }
 
-// DOM0 DOES THE MAXIMIZE (docs/ADR-windows.md 18). Windows maximizes into its one display, the size of the whole dom0
-// screen, so on a multi-monitor dom0 a guest-side maximize spans every monitor (GitHub issue 9). dom0's window manager
-// knows the monitors, its panels and its frame: the request goes to it as the protocol's WINDOW_FLAG_FULLSCREEN, which
-// gui-daemon substitutes with _NET_WM_STATE_MAXIMIZED_VERT|HORZ when fullscreen is not allowed for the qube - the
-// default (xside.c handle_window_flags) - and acks back as FULLSCREEN. dom0's configure then lands in HandleConfigure,
-// which restores the window in the guest and applies dom0's size (TakeDom0Maximize). A second guest-side maximize while
-// dom0 holds it maximized asks for the unmaximize, so the guest's own button toggles. With gui-allow-fullscreen set on
-// the qube, dom0 makes it fullscreen on that monitor instead: dom0's per-qube choice.
-// Called from UpdateWindowData with g_csWatchedWindows held, like the minimize flag beside it.
-static void RequestDom0Maximize(IN WINDOW_DATA* entry)
-{
-    if (!g_SeamlessMode || entry->IsOverrideRedirect || entry->Synthesized || !entry->IsVisible ||
-        entry->IsIconic || !entry->CreateSent || entry->DeletePending || entry->RecreatePending ||
-        (entry->Style & WS_CHILD) || ShellSurfaceKind(entry) != ShellSurfaceNone)
-        return;
-    // Captioned windows only - WS_CAPTION, or the caption seamless mode stripped. A borderless window filling the
-    // screen already asked dom0 at its map (WINDOW_FLAG_FULLSCREEN, ShouldAcceptWindow's Mode 2), untouched by this.
-    if ((entry->Style & WS_CAPTION) != WS_CAPTION && !entry->CaptionWasStripped)
-        return;
-    const BOOL set = !entry->Dom0Maximized;
-    LogInfo("QGADOM0MAX 0x%x: maximized in the guest at (%d,%d) %ux%u - asking dom0 to %S it",
-        entry->Handle, entry->X, entry->Y, entry->Width, entry->Height, set ? "maximize" : "unmaximize");
-    if (SendWindowFlags(entry->Handle, set ? WINDOW_FLAG_FULLSCREEN : 0, set ? 0 : WINDOW_FLAG_FULLSCREEN)
-        == ERROR_SUCCESS)
-        entry->Dom0MaxPending = TRUE;
-}
+// A MAXIMIZE IS WINDOWS' OWN (docs/ADR-windows.md 18.4, superseded by the owner 2026-12-18). With dom0's monitor layout
+// applied (resolution.c, ADR-display point 6) the guest has one monitor per dom0 monitor and Windows maximizes onto the
+// one the window is on, as GitHub issue 9 asks. The hand-off to dom0's window manager that stood here (17-18 Dec) is
+// removed: «also this fix makes zero sense».
 
 ULONG AddWindow(IN WINDOW_DATA* entry)
 {
-    entry->WasZoomed = (entry->Style & WS_MAXIMIZE) != 0;   // adopted maximized: left as it is (ADR-windows 17 point 4)
     ULONG status = ERROR_SUCCESS;
     LogVerbose("start, handle 0x%x, visible %d, iconic %d", entry->Handle, entry->IsVisible, entry->IsIconic);
     InsertTailList(&g_WatchedWindowsList, &entry->ListEntry);
@@ -8779,8 +8756,6 @@ static ULONG SendWindowConfigureIfChanged(IN OUT WINDOW_DATA* entry)
 
     if (entry->Synthesized)
         return ERROR_SUCCESS; // never announced; see main.h
-    if (entry->Dom0MaxPending)
-        return ERROR_SUCCESS; // the guest's own maximized geometry spans every dom0 monitor; dom0's answer sets it (ADR-windows 18)
     int annX, annY; CfgAnnounceOrigin(entry, &annX, &annY);
     if (entry->CfgSentValid &&
         entry->LastCfgX == annX && entry->LastCfgY == annY &&
@@ -8958,13 +8933,6 @@ void ApplyPendingDaemonMove(IN OUT WINDOW_DATA* entry)
         LogDebug("0x%x: daemon move refused for a shell surface (slice anchor)", entry->Handle);
         return;
     }
-
-    // Still maximized in the guest: the restore TakeDom0Maximize posted has not landed (ADR-windows 18). Posting now would
-    // measure the frame delta on the maximized window, and the restore landing first would read as the post being taken,
-    // so the window's pre-maximize rect would be announced. Kept pending - which holds announces (DaemonGeometryUnsettled)
-    // - until a pass finds the window normal.
-    if (IsZoomed(entry->Handle))
-        return;
 
     DWORD now = GetTickCount();
 
@@ -11887,17 +11855,6 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
             }
         }
         windowData->IsIconic = FALSE;
-    }
-
-    // A maximize made inside the guest is handed to dom0 (docs/ADR-windows.md 18). Only the transition counts, and
-    // the minimized branch above never reaches here, so a window restored to its maximized state is not re-asked.
-    {
-        const BOOL zoomed = (data.Style & WS_MAXIMIZE) != 0;
-        if (zoomed && !windowData->WasZoomed)
-            RequestDom0Maximize(windowData);
-        else if (!zoomed)
-            windowData->Dom0MaxPending = FALSE;   // restored in the guest before dom0 answered: announced as before
-        windowData->WasZoomed = zoomed;
     }
 
     // coords
