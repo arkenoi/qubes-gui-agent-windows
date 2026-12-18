@@ -410,6 +410,14 @@ ULONG EnsureQubesIddSolo(void)
             iddAttached = TRUE;
             iddPrimary = (dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) ? TRUE : FALSE;
         }
+        else if (IsQubesIddAdapter(dev.DeviceString))
+        {
+            // Another Qubes IDD source is one of dom0's other monitors (driver 95ddd811, one monitor per
+            // dom0 monitor), never a display to detach - the enumeration above skips it the same way.
+            // Counting it reported FAILED on a correct two-monitor desktop (measured 2026-12-18, win10-mx:
+            // "'\\.\DISPLAY3' ('Qubes Idd') is STILL attached").
+            continue;
+        }
         else
         {
             othersStillAttached++;
