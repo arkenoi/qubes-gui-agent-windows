@@ -1841,7 +1841,9 @@ static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height)
         return ERROR_INVALID_PARAMETER;
     }
 
-    if (width == g_ScreenWidth && height == g_ScreenHeight)
+    // A forced obtain (dom0's monitors went from several to one) is never a no-op: g_Screen* is still the
+    // layout's bounding box, the host size - measured 2026-12-18 on win11-mx, RESNOOP kept two monitors.
+    if (width == g_ScreenWidth && height == g_ScreenHeight && !g_LayoutForceObtain)
     {
         LogInfo("RESNOOP %lux%lu", width, height);
         return ERROR_SUCCESS;
@@ -1853,7 +1855,7 @@ static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height)
     // Remember the one (request -> applied) pair that last mismatched and skip its
     // repeats for a bounded time; the TTL keeps a later-possible mode (fresh IDD mode
     // set, monitor change) retryable, and any successful exact apply clears it.
-    if (g_LastMismatchReqW == width && g_LastMismatchReqH == height &&
+    if (!g_LayoutForceObtain && g_LastMismatchReqW == width && g_LastMismatchReqH == height &&
         g_LastMismatchAppliedW == g_ScreenWidth && g_LastMismatchAppliedH == g_ScreenHeight &&
         GetTickCount64() < g_LastMismatchUntil)
     {
