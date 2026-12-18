@@ -2091,6 +2091,18 @@ static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height)
         modeConfirmed = offered;
     }
 
+    // Several monitors -> one: the replug brings the VGA output back, and the solo pass detaching it AFTER this apply
+    // reset the IDD monitor to its EDID-preferred 1920x1080 - measured 2026-12-18 on win11-mx (build of dfafa25:
+    // applied 5120x1440, solo detach 1.5 s later, RESDRIFT 1920x1080). The same SetDisplayConfig the layout uses,
+    // with ONE monitor - the IDD's connector 0 alone, at this size, saved to the database - keeps the VGA out.
+    if (forced && modeConfirmed)
+    {
+        const QUBES_MONITOR one = { (LONG)width, (LONG)height, 0, 0, 0, 0 };
+        DWORD placed = LayoutTopologyApply(&one, 1);
+        LogInfo("MONLAYOUT one monitor placed alone at %lux%lu: %s (0x%lx)", width, height,
+            placed == ERROR_SUCCESS ? L"ok" : L"FAILED", placed);
+    }
+
     // No confirmation that the mode is offered -> let a refused apply settle (see the window in
     // SetVideoModeInternal). A confirmed mode that is then refused is a contradiction, not a race,
     // and keeps reporting on the first refusal.
