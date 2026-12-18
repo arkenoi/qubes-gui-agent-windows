@@ -10889,6 +10889,14 @@ BOOL ShouldAcceptWindow(IN const WINDOW_DATA *data)
     if (!g_ShowTaskbar && data->Handle == g_TaskbarWindow)
         return FALSE;
 
+    // THE TASKBAR ON A SECOND MONITOR. With dom0's monitor layout (ADR-display point 6) Windows draws a taskbar on
+    // every extra monitor, one Shell_SecondaryTrayWnd each, made and destroyed as monitors come and go - so it is
+    // refused by class, not by a handle found once. Seen by the owner 2026-12-18 («what is that o-r window?») as a
+    // 2560x48 strip under monitor 2 of win11-mx. Refused even while g_ShowTaskbar holds: the UAC stand-in's button
+    // is on the primary taskbar (ADR-uac 7).
+    if (0 == wcscmp(data->Class, L"Shell_SecondaryTrayWnd"))
+        return FALSE;
+
     // AN OWNED POPUP THAT LIES WHOLLY INSIDE ITS OWNER IS NOT A SECOND WINDOW.
     //
     // A WinUI popup - a tooltip, a flyout, a teaching tip - is its own top-level HWND, so it used
