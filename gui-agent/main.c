@@ -8386,7 +8386,8 @@ static BOOL RestoreWindowOpenedMaximized(IN const WINDOW_DATA* entry)
 // Called from UpdateWindowData with g_csWatchedWindows held, like the minimize flag beside it.
 static void RequestDom0Maximize(IN WINDOW_DATA* entry)
 {
-    if (!g_SeamlessMode || entry->IsOverrideRedirect || entry->Synthesized || !entry->IsVisible ||
+    // Mode 2 (service.gui-fullscreen) keeps a screen-sized window's fullscreen to its own gate (ADR-windows 2, 18 point 5).
+    if (!g_SeamlessMode || g_ShowFullscreenScreen || entry->IsOverrideRedirect || entry->Synthesized || !entry->IsVisible ||
         entry->IsIconic || !entry->CreateSent || entry->DeletePending || entry->RecreatePending ||
         (entry->Style & WS_CHILD) || ShellSurfaceKind(entry) != ShellSurfaceNone)
         return;
@@ -8395,7 +8396,7 @@ static void RequestDom0Maximize(IN WINDOW_DATA* entry)
     if ((entry->Style & WS_CAPTION) != WS_CAPTION && !entry->CaptionWasStripped)
         return;
     const BOOL set = !entry->Dom0Maximized;
-    LogInfo("QGADOM0MAX 0x%x: maximized in the guest at (%d,%d) %ux%u - asking dom0 to %s it",
+    LogInfo("QGADOM0MAX 0x%x: maximized in the guest at (%d,%d) %ux%u - asking dom0 to %S it",
         entry->Handle, entry->X, entry->Y, entry->Width, entry->Height, set ? "maximize" : "unmaximize");
     if (SendWindowFlags(entry->Handle, set ? WINDOW_FLAG_FULLSCREEN : 0, set ? 0 : WINDOW_FLAG_FULLSCREEN)
         == ERROR_SUCCESS)

@@ -1184,6 +1184,14 @@ static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
             {
                 BOOL noMove = (data->X == configureMsg.x && data->Y == configureMsg.y);
                 BOOL noSize = (data->Width == configureMsg.width && data->Height == configureMsg.height);
+                // dom0's answer to a maximize handed over (ADR-windows 18) is always applied: the window was shown normal
+                // above, so a fullscreen answer equal to the zoomed rect it held is still a change in the guest. With
+                // noSize FALSE the restart-placement block below takes its !noSize path and leaves this configure alone.
+                if (dom0MaxAnswer)
+                {
+                    noMove = FALSE;
+                    noSize = FALSE;
+                }
                 // RESTART PLACEMENT (P3; owner 2026-10-01: "try a cheap fix and drop it if it is complicated"; Jev 0.84). A
                 // window a bulk pass re-created (agent restart, seamless re-entry) already sat where the previous agent had
                 // synced it with dom0; dom0's WM put its FRAME at that position and so the client one frame-size down-right
@@ -1674,7 +1682,7 @@ static DWORD HandleWindowFlags(IN HWND window)
         if (data)
         {
             data->Dom0Maximized = (flagsMsg.flags_set & WINDOW_FLAG_FULLSCREEN) != 0;
-            LogInfo("QGADOM0MAX 0x%x: dom0 reports it %s", window, data->Dom0Maximized ? "maximized" : "unmaximized");
+            LogInfo("QGADOM0MAX 0x%x: dom0 reports it %S", window, data->Dom0Maximized ? "maximized" : "unmaximized");
         }
         LeaveCriticalSection(&g_csWatchedWindows);
     }
