@@ -278,6 +278,18 @@ ULONG EnsureQubesIddSolo(void)
 
         if (IsQubesIddAdapter(dev.DeviceString))
         {
+            // ONE SOURCE PER SUPPORTED MONITOR (driver 95ddd811, MaxMonitorsSupported 8): Windows lists eight
+            // 'Qubes Idd' sources even with one monitor, and keeping the LAST match picked DISPLAY9, a source
+            // with no monitor - measured 2026-12-18 on win11-mx: "'\\.\DISPLAY9' has no display modes yet",
+            // topology left untouched for good. Win11 attached DISPLAY2 itself; Win10 does not, so its desktop
+            // would never reach the IDD. Take a source that HAS a monitor, and keep the first attached one.
+            DISPLAY_DEVICEW mon;
+            ZeroMemory(&mon, sizeof(mon));
+            mon.cb = sizeof(mon);
+            if (!EnumDisplayDevicesW(dev.DeviceName, 0, &mon, 0))
+                continue;
+            if (iddName[0] && iddIsPrimary)
+                continue;
             StringCchCopyW(iddName, ARRAYSIZE(iddName), dev.DeviceName);
             iddIsPrimary = ((dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
                             (dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) ? TRUE : FALSE;
