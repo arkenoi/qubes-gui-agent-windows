@@ -259,6 +259,8 @@ ULONG EnsureQubesIddSolo(void)
 
     DISPLAY_DEVICEW dev;
     WCHAR iddName[CCHDEVICENAME] = { 0 };
+    BOOL sawIdd = FALSE;        // any 'Qubes Idd' source listed, with or without a monitor
+    BOOL iddAttached = FALSE;   // the picked source is attached to the desktop
     WCHAR attached[16][CCHDEVICENAME];
     // Everything needed to put a detached display back exactly as it was, captured BEFORE
     // the detach. Without this a rollback would have to guess a mode and a position.
@@ -282,14 +284,15 @@ ULONG EnsureQubesIddSolo(void)
             // 'Qubes Idd' sources even with one monitor, and keeping the LAST match picked DISPLAY9, a source
             // with no monitor - measured 2026-12-18 on win11-mx: "'\\.\DISPLAY9' has no display modes yet",
             // topology left untouched for good. Win11 attached DISPLAY2 itself; Win10 does not, so its desktop
-            // would never reach the IDD. Take a source that HAS a monitor, and keep the first attached one.
-            DISPLAY_DEVICEW mon;
-            ZeroMemory(&mon, sizeof(mon));
-            mon.cb = sizeof(mon);
-            if (!EnumDisplayDevicesW(dev.DeviceName, 0, &mon, 0))
+            // would never reach the IDD. Take a source that OFFERS MODES (the readiness test below: an IddCx
+            // source stays modeless until its monitor arrives), and keep the first ATTACHED one.
+            DWORD probeW = 0, probeH = 0;
+            sawIdd = TRUE;
+            if (!AdapterHasModes(dev.DeviceName, &probeW, &probeH))
                 continue;
-            if (iddName[0] && iddIsPrimary)
+            if (iddName[0] && iddAttached)
                 continue;
+            iddAttached = (dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ? TRUE : FALSE;
             StringCchCopyW(iddName, ARRAYSIZE(iddName), dev.DeviceName);
             iddIsPrimary = ((dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
                             (dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) ? TRUE : FALSE;
@@ -319,6 +322,14 @@ ULONG EnsureQubesIddSolo(void)
         }
     }
 
+    if (!iddName[0] && sawIdd)
+    {
+        // IDD sources exist but none offers modes yet: the monitor has not arrived (a cold boot's
+        // first seconds). Not-ready, so the startup wrapper retries, exactly as the readiness gate
+        // below answered when the single source was picked regardless of its modes.
+        LogWarning("IDD solo: no Qubes IDD source has display modes yet (monitor not arrived) - leaving the topology untouched, will retry");
+        return ERROR_NOT_READY;
+    }
     if (!iddName[0])
     {
         // No IDD present. This is the Basic Display Adapter configuration, which is a
