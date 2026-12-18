@@ -1129,10 +1129,14 @@ static DWORD LayoutWriteMonitors(IN DWORD n, OUT BOOL* changed)
     want[used++] = L'\0';
 
     DWORD cb = sizeof(have) - 2 * sizeof(WCHAR);
-    if (ERROR_SUCCESS == RegGetValueW(HKEY_LOCAL_MACHINE, REG_QUBES_IDD_KEY, REG_QUBES_IDD_MONITORS_VALUE,
-            RRF_RT_REG_MULTI_SZ, NULL, have, &cb) &&
-        cb == used * sizeof(WCHAR) && 0 == memcmp(have, want, cb))
+    LSTATUS rc = RegGetValueW(HKEY_LOCAL_MACHINE, REG_QUBES_IDD_KEY, REG_QUBES_IDD_MONITORS_VALUE,
+        RRF_RT_REG_MULTI_SZ, NULL, have, &cb);
+    if (rc == ERROR_SUCCESS && cb == used * sizeof(WCHAR) && 0 == memcmp(have, want, cb))
         return ERROR_SUCCESS;
+    // Measured 2026-12-18 on win11-mx: a mid-session layout event reported this list changed with the value
+    // identical before and after, while the same compare matched at boot. Say what the read returned.
+    LogInfo("MONLAYOUT monitor list differs: read rc=%ld cb=%lu want=%lu first=0x%04x", rc, cb,
+        (ULONG)(used * sizeof(WCHAR)), (unsigned)have[0]);
 
     HKEY key;
     DWORD status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_QUBES_IDD_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL);
