@@ -78,6 +78,8 @@ static BOOL ErrBoxIsSystemBoxHwnd(IN HWND hwnd);   // defined below; used by Add
 
 #define FULLSCREEN_ON_EVENT_NAME L"QUBES_GUI_AGENT_FULLSCREEN_ON"
 #define FULLSCREEN_OFF_EVENT_NAME L"QUBES_GUI_AGENT_FULLSCREEN_OFF"
+// guest/set-monitor-layout.ps1 (qubes.SetMonitorLayout) sets it after storing dom0's layout.
+#define MONITOR_LAYOUT_EVENT_NAME L"QUBES_GUI_AGENT_MONITOR_LAYOUT"
 
 extern struct libvchan *g_Vchan;
 
@@ -11151,9 +11153,9 @@ BOOL ShouldAcceptWindow(IN const WINDOW_DATA *data)
     // NOTE: the whole-screen "boot/shutdown SCREEN" (window 0) is Mode 1, handled
     // UNCONDITIONALLY in SetSeamlessMode above and NOT by this feature. Zero screen size
     // (pre-xconf) disables the gate.
+    // With dom0's layout of several monitors "the screen" is any ONE of them (ResolutionCoversMonitor).
     if (g_SeamlessMode && g_ScreenWidth && g_ScreenHeight &&
-        data->Width  >= (g_ScreenWidth  - g_ScreenWidth  / 100) &&
-        data->Height >= (g_ScreenHeight - g_ScreenHeight / 100))
+        ResolutionCoversMonitor((LONG)data->Width, (LONG)data->Height, 99))
     {
         // MODE 1 - the boot/shutdown/logon SCREEN: UNCONDITIONALLY denied, never an app, not
         // gated by the feature. Windows renders login, lock, "shutting down" and the initial
@@ -17545,6 +17547,9 @@ static ULONG WINAPI WatchForEvents(void)
     HANDLE fullScreenOffEvent = CreateNamedEvent(FULLSCREEN_OFF_EVENT_NAME);
     if (!fullScreenOffEvent)
         return LastErrorOrFailure();
+    HANDLE monLayoutEvent = CreateNamedEvent(MONITOR_LAYOUT_EVENT_NAME);
+    if (!monLayoutEvent)
+        return LastErrorOrFailure();
 
     g_VchanClientConnected = FALSE;
     vchanIoInProgress = FALSE;
@@ -17635,6 +17640,7 @@ static ULONG WINAPI WatchForEvents(void)
     BOOL capDeadReported = FALSE;   // QGACAPDEAD fires once per departure, not once per pass
     BOOL hookDeadReported = FALSE;  // window-tracking-stopped is sent once: the thread is never restarted
     int hookEventIdx = -1;
+    int monLayoutIdx = -1;
     ULONGLONG degradedLogLast = 0;
 
     // The helpers' first launch must not wait for an unrelated wake: the loop below no longer caps its wait for them.
@@ -17999,6 +18005,12 @@ static ULONG WINAPI WatchForEvents(void)
             hookEventIdx = (int)eventCount;
             watchedEvents[eventCount++] = g_WindowEventThread;
         }
+        monLayoutIdx = -1;
+        if (eventCount < MAXIMUM_WAIT_OBJECTS)
+        {
+            monLayoutIdx = (int)eventCount;
+            watchedEvents[eventCount++] = monLayoutEvent;
+        }
 
         // Wait for events.
         signaledEvent = WaitForMultipleObjects(eventCount, watchedEvents, FALSE, waitTimeout);
@@ -18096,6 +18108,12 @@ static ULONG WINAPI WatchForEvents(void)
         NotifBridgeSupervise();   // every wake, waits for nothing; no-op unless the NotifyBridge gate is on
         EtwProxyPoke();   // launch-precondition only (console session / user change); proxy
                           // DEATH is detected by its exit-wait, not here (etwproxy.c)
+
+        if (monLayoutIdx >= 0 && (int)signaledEvent == monLayoutIdx)
+        {
+            ResolutionMonitorLayoutChanged();   // dom0's monitors changed (ADR-display 4.6)
+            continue;
+        }
 
         if (hookEventIdx >= 0 && (int)signaledEvent == hookEventIdx)
         {

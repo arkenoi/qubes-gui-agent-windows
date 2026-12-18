@@ -51,6 +51,11 @@ extern BOOL g_ResolutionFromDom0;
 
 DWORD RequestResolutionChange(IN LONG width, IN LONG height, IN const WCHAR* source);
 ULONG SetVideoMode(IN ULONG width, IN ULONG height, IN const WCHAR* source);
+// qubes.SetMonitorLayout signalled (guest/set-monitor-layout.ps1): re-apply the desktop from dom0's layout.
+void ResolutionMonitorLayoutChanged(void);
+// A window of w x h covers the guest desktop or one of dom0's monitors (>= pct% of each side).
+BOOL ResolutionCoversMonitor(IN LONG w, IN LONG h, IN ULONG pct);
+BOOL ResolutionIsMonitorSize(IN LONG w, IN LONG h);
 
 // Re-read the actual current display mode and adopt it into g_ScreenWidth/Height if the
 // belief drifted (out-of-band mode reversion - see RESDRIFT). Safe from the display-change

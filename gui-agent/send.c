@@ -999,6 +999,7 @@ ULONG SendWindowMap(IN const WINDOW_DATA *windowData OPTIONAL)
     // if the window takes the whole screen (like logon window), try to make it fullscreen in dom0
     if (!windowData || (windowData->Width == g_ScreenWidth && windowData->Height == g_ScreenHeight))
     {
+
         status = SendScreenHints(); // min/max screen size
         if (ERROR_SUCCESS != status)
             return status;
@@ -1014,6 +1015,16 @@ ULONG SendWindowMap(IN const WINDOW_DATA *windowData OPTIONAL)
             if (ERROR_SUCCESS != status)
                 return status;
         }
+    }
+    // ...or exactly one of dom0's monitors, with its layout in force (ADR-display 4.6): the same request,
+    // and dom0's gui-allow-fullscreen decides it the same way (fullscreen, else a maximize).
+    else if (g_ScreenWidth == g_HostScreenWidth && g_ScreenHeight == g_HostScreenHeight &&
+        ResolutionIsMonitorSize((LONG)windowData->Width, (LONG)windowData->Height))
+    {
+        LogDebug("fullscreen window (one monitor)");
+        status = SendWindowFlags(windowData->Handle, WINDOW_FLAG_FULLSCREEN, 0);
+        if (ERROR_SUCCESS != status)
+            return status;
     }
 
     return ERROR_SUCCESS;

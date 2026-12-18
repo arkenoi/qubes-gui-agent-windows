@@ -290,7 +290,11 @@ ULONG EnsureQubesIddSolo(void)
             sawIdd = TRUE;
             if (!AdapterHasModes(dev.DeviceName, &probeW, &probeH))
                 continue;
-            if (iddName[0] && pickedAttached)
+            // With dom0's layout several IDD sources are attached: the PRIMARY one is the solo source, or
+            // the pass below would move the primary to monitor 2 (ADR-display 4.6).
+            if (iddName[0] && pickedAttached &&
+                (iddIsPrimary || !(dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
+                 !(dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)))
                 continue;
             pickedAttached = (dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ? TRUE : FALSE;
             StringCchCopyW(iddName, ARRAYSIZE(iddName), dev.DeviceName);
@@ -1022,6 +1026,269 @@ static void RecentSizeNote(IN ULONG w, IN ULONG h)
     ReleaseSRWLockExclusive(&g_RecentLock);
 }
 
+// ---------------------------------------------------------------------------------------------
+// DOM0'S MONITOR LAYOUT (owner 2026-12-18: "honor dom0 display configuration"; ADR-display 4.6).
+// guest/set-monitor-layout.ps1 (qubes.SetMonitorLayout) stores dom0's lines "W H X Y W_MM H_MM" as
+// REG_MULTI_SZ HKLM\SOFTWARE\QubesIDD\Layout. The agent - the sole writer of the driver's lists - makes
+// one IDD monitor per line: 'Monitors' carries each physical size (the driver puts it in that monitor's
+// EDID), 'Modes' carries each size, and SetDisplayConfig places each monitor at dom0's position.
+// Measured on win10-mx (findings/idd.md, LAYOUT PLACEMENT): a target's connectorInstance is the driver's
+// connector index, which is the layout line; two SetDisplayConfig calls - activate, then place - held.
+#define REG_QUBES_IDD_LAYOUT_VALUE    L"Layout"
+#define REG_QUBES_IDD_MONITORS_VALUE  L"Monitors"
+#define QUBES_LAYOUT_MAX              8   // the driver's QUBES_IDD_MAX_MONITORS
+
+typedef struct _QUBES_MONITOR
+{
+    LONG W, H, X, Y;     // dom0 pixels
+    DWORD WMm, HMm;      // dom0's DPI-bucketed physical size, 0 = undefined
+} QUBES_MONITOR;
+
+// The layout in force: set by ResolutionApplyMonitorLayout, read by BuildIddModeSet. 0 = none - one
+// monitor, the path every guest took before 2026-12-18.
+static QUBES_MONITOR g_Layout[QUBES_LAYOUT_MAX];
+static DWORD g_LayoutCount = 0;
+
+static DWORD LayoutRead(OUT QUBES_MONITOR* out, OUT DWORD* count)
+{
+    WCHAR buf[QUBES_LAYOUT_MAX * 64 + 2] = { 0 };
+    DWORD cb = sizeof(buf) - 2 * sizeof(WCHAR);
+    *count = 0;
+    DWORD status = RegGetValueW(HKEY_LOCAL_MACHINE, REG_QUBES_IDD_KEY, REG_QUBES_IDD_LAYOUT_VALUE,
+        RRF_RT_REG_MULTI_SZ, NULL, buf, &cb);
+    if (status != ERROR_SUCCESS)
+        return status;   // FILE_NOT_FOUND: dom0 never sent one (no-monitor-layout set)
+    for (const WCHAR* p = buf; *p; p += wcslen(p) + 1)
+    {
+        QUBES_MONITOR m = { 0 };
+        if (*count >= QUBES_LAYOUT_MAX ||
+            swscanf_s(p, L"%ld %ld %ld %ld %lu %lu", &m.W, &m.H, &m.X, &m.Y, &m.WMm, &m.HMm) != 6 ||
+            m.W <= 0 || m.H <= 0 || !IS_RESOLUTION_VALID((ULONG)m.W, (ULONG)m.H))
+        {
+            LogWarning("MONLAYOUT stored line '%s' unusable - the stored layout is ignored", p);
+            *count = 0;
+            return ERROR_INVALID_DATA;
+        }
+        out[(*count)++] = m;
+    }
+    return *count ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
+
+// The guest's coordinates ARE dom0's only when its primary - which Windows always puts at (0,0) - is the
+// monitor at dom0's (0,0), and the bounding box is the host screen dom0 announced. A layout that is not
+// (no monitor at the origin, or a stored layout from another screen) is not applied: one monitor, said.
+static BOOL LayoutUsable(IN const QUBES_MONITOR* l, IN DWORD n, IN ULONG hostW, IN ULONG hostH)
+{
+    LONG right = 0, bottom = 0;
+    BOOL origin = FALSE;
+    for (DWORD i = 0; i < n; i++)
+    {
+        if (l[i].X < 0 || l[i].Y < 0)
+            return FALSE;
+        if (l[i].X == 0 && l[i].Y == 0)
+            origin = TRUE;
+        right = max(right, l[i].X + l[i].W);
+        bottom = max(bottom, l[i].Y + l[i].H);
+    }
+    if (!origin)
+    {
+        LogWarning("MONLAYOUT no monitor at dom0's (0,0) - not applied, one monitor (guest coordinates would need an offset)");
+        return FALSE;
+    }
+    if ((ULONG)right != hostW || (ULONG)bottom != hostH)
+    {
+        LogWarning("MONLAYOUT stored layout spans %ldx%ld, the host screen is %lux%lu - not applied, one monitor",
+            right, bottom, hostW, hostH);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// 'Monitors' = one "WIDTH_MMxHEIGHT_MM" per layout line, in line order (connector i = line i).
+// *changed reports whether the driver's monitor set must be re-read.
+static DWORD LayoutWriteMonitors(IN const QUBES_MONITOR* l, IN DWORD n, OUT BOOL* changed)
+{
+    WCHAR want[QUBES_LAYOUT_MAX * 24 + 2] = { 0 };
+    WCHAR have[QUBES_LAYOUT_MAX * 24 + 2] = { 0 };
+    DWORD used = 0;
+    *changed = FALSE;
+    for (DWORD i = 0; i < n; i++)
+    {
+        if (FAILED(StringCchPrintfW(want + used, RTL_NUMBER_OF(want) - used - 1, L"%lux%lu", l[i].WMm, l[i].HMm)))
+            return ERROR_INSUFFICIENT_BUFFER;
+        used += (DWORD)wcslen(want + used) + 1;
+    }
+    want[used++] = L'\0';
+
+    DWORD cb = sizeof(have) - 2 * sizeof(WCHAR);
+    if (ERROR_SUCCESS == RegGetValueW(HKEY_LOCAL_MACHINE, REG_QUBES_IDD_KEY, REG_QUBES_IDD_MONITORS_VALUE,
+            RRF_RT_REG_MULTI_SZ, NULL, have, &cb) &&
+        cb == used * sizeof(WCHAR) && 0 == memcmp(have, want, cb))
+        return ERROR_SUCCESS;
+
+    HKEY key;
+    DWORD status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_QUBES_IDD_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL);
+    if (status != ERROR_SUCCESS)
+        return win_perror2(status, "opening the IDD key for Monitors");
+    status = RegSetValueExW(key, REG_QUBES_IDD_MONITORS_VALUE, 0, REG_MULTI_SZ, (const BYTE*)want, used * sizeof(WCHAR));
+    RegCloseKey(key);
+    if (status != ERROR_SUCCESS)
+        return win_perror2(status, "writing the IDD Monitors value");
+    *changed = TRUE;
+    return ERROR_SUCCESS;
+}
+
+static LONG LayoutQueryConfig(IN UINT32 flags, OUT DISPLAYCONFIG_PATH_INFO** paths, OUT UINT32* np,
+    OUT DISPLAYCONFIG_MODE_INFO** modes, OUT UINT32* nm)
+{
+    *paths = NULL; *modes = NULL; *np = 0; *nm = 0;
+    LONG rc = GetDisplayConfigBufferSizes(flags, np, nm);
+    if (rc != ERROR_SUCCESS)
+        return rc;
+    *paths = calloc(max(*np, 1), sizeof(**paths));
+    *modes = calloc(max(*nm, 1), sizeof(**modes));
+    if (!*paths || !*modes)
+        return ERROR_OUTOFMEMORY;
+    return QueryDisplayConfig(flags, np, *paths, nm, *modes, NULL);
+}
+
+// The layout line a path's target is, or -1 for a target that is not a Qubes IDD monitor (the VGA).
+static LONG LayoutTargetConnector(IN const DISPLAYCONFIG_PATH_INFO* path)
+{
+    DISPLAYCONFIG_TARGET_DEVICE_NAME tn;
+    ZeroMemory(&tn, sizeof(tn));
+    tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    tn.header.size = sizeof(tn);
+    tn.header.adapterId = path->targetInfo.adapterId;
+    tn.header.id = path->targetInfo.id;
+    if (DisplayConfigGetDeviceInfo(&tn.header) != ERROR_SUCCESS || !wcsstr(tn.monitorDevicePath, L"#QBS0001#"))
+        return -1;
+    return (LONG)tn.connectorInstance;
+}
+
+// One ACTIVE path per layout line (target = that connector's monitor, source = a free source of the same
+// adapter), every other path - the VGA - left out; then each source mode sized and placed; then read back:
+// SDC_ALLOW_CHANGES may substitute a mode and still return 0, so the exact sizes and positions are checked.
+static DWORD LayoutTopologyApply(IN const QUBES_MONITOR* l, IN DWORD n)
+{
+    const UINT32 sdc = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE;
+    DISPLAYCONFIG_PATH_INFO* paths = NULL;
+    DISPLAYCONFIG_MODE_INFO* modes = NULL;
+    DISPLAYCONFIG_PATH_INFO chosen[QUBES_LAYOUT_MAX];
+    UINT32 np = 0, nm = 0;
+    DWORD status = ERROR_SUCCESS;
+
+    LONG rc = LayoutQueryConfig(QDC_ALL_PATHS, &paths, &np, &modes, &nm);
+    if (rc != ERROR_SUCCESS)
+    {
+        status = win_perror2(rc, "MONLAYOUT QueryDisplayConfig(all)");
+        goto end;
+    }
+    for (DWORD li = 0; li < n; li++)
+    {
+        LONG pick = -1;
+        for (int pass = 0; pass < 2 && pick < 0; pass++)      // pass 0: the path already active for it
+        {
+            for (UINT32 i = 0; i < np && pick < 0; i++)
+            {
+                const DISPLAYCONFIG_PATH_INFO* p = &paths[i];
+                if (!p->targetInfo.targetAvailable)
+                    continue;
+                if (pass == 0 && !(p->flags & DISPLAYCONFIG_PATH_ACTIVE))
+                    continue;
+                if (memcmp(&p->sourceInfo.adapterId, &p->targetInfo.adapterId, sizeof(LUID)))
+                    continue;
+                BOOL used = FALSE;
+                for (DWORD k = 0; k < li; k++)
+                    if (chosen[k].sourceInfo.id == p->sourceInfo.id &&
+                        !memcmp(&chosen[k].sourceInfo.adapterId, &p->sourceInfo.adapterId, sizeof(LUID)))
+                        used = TRUE;
+                if (used || LayoutTargetConnector(p) != (LONG)li)
+                    continue;
+                pick = (LONG)i;
+            }
+        }
+        if (pick < 0)
+        {
+            LogError("MONLAYOUT no display path for monitor %lu - the driver has not presented it", li);
+            status = ERROR_NOT_READY;
+            goto end;
+        }
+        chosen[li] = paths[pick];
+        chosen[li].sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        chosen[li].targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        chosen[li].flags = DISPLAYCONFIG_PATH_ACTIVE;
+    }
+    rc = SetDisplayConfig(n, chosen, 0, NULL, sdc);
+    if (rc != ERROR_SUCCESS)
+    {
+        status = win_perror2(rc, "MONLAYOUT SetDisplayConfig(activate)");
+        goto end;
+    }
+
+    free(paths); free(modes);
+    rc = LayoutQueryConfig(QDC_ONLY_ACTIVE_PATHS, &paths, &np, &modes, &nm);
+    if (rc != ERROR_SUCCESS)
+    {
+        status = win_perror2(rc, "MONLAYOUT QueryDisplayConfig(active)");
+        goto end;
+    }
+    for (UINT32 i = 0; i < np; i++)
+    {
+        LONG li = LayoutTargetConnector(&paths[i]);
+        UINT32 smi = paths[i].sourceInfo.modeInfoIdx;
+        if (li < 0 || (DWORD)li >= n || smi == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || smi >= nm ||
+            modes[smi].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        {
+            LogError("MONLAYOUT active path %u is not one of the %lu layout monitors (connector %ld)", i, n, li);
+            status = ERROR_INVALID_DATA;
+            goto end;
+        }
+        modes[smi].sourceMode.width = (UINT32)l[li].W;
+        modes[smi].sourceMode.height = (UINT32)l[li].H;
+        modes[smi].sourceMode.position.x = l[li].X;
+        modes[smi].sourceMode.position.y = l[li].Y;
+    }
+    rc = SetDisplayConfig(np, paths, nm, modes, sdc);
+    if (rc != ERROR_SUCCESS)
+    {
+        status = win_perror2(rc, "MONLAYOUT SetDisplayConfig(place)");
+        goto end;
+    }
+
+    free(paths); free(modes);
+    rc = LayoutQueryConfig(QDC_ONLY_ACTIVE_PATHS, &paths, &np, &modes, &nm);
+    if (rc != ERROR_SUCCESS || np != n)
+    {
+        LogError("MONLAYOUT readback: rc=%ld, %u active path(s) for %lu monitor(s)", rc, np, n);
+        status = rc != ERROR_SUCCESS ? (DWORD)rc : ERROR_INVALID_DATA;
+        goto end;
+    }
+    for (UINT32 i = 0; i < np; i++)
+    {
+        LONG li = LayoutTargetConnector(&paths[i]);
+        UINT32 smi = paths[i].sourceInfo.modeInfoIdx;
+        if (li < 0 || (DWORD)li >= n || smi >= nm)
+        {
+            status = ERROR_INVALID_DATA;
+            goto end;
+        }
+        const DISPLAYCONFIG_SOURCE_MODE* sm = &modes[smi].sourceMode;
+        if (sm->width != (UINT32)l[li].W || sm->height != (UINT32)l[li].H ||
+            sm->position.x != l[li].X || sm->position.y != l[li].Y)
+        {
+            LogError("MONLAYOUT readback: monitor %ld is %ux%u@%ld,%ld, wanted %ldx%ld@%ld,%ld", li,
+                sm->width, sm->height, sm->position.x, sm->position.y, l[li].W, l[li].H, l[li].X, l[li].Y);
+            status = ERROR_INVALID_DATA;
+            goto end;
+        }
+    }
+end:
+    free(paths);
+    free(modes);
+    return status;
+}
+
 // Build the multi-sz mode set for a target size. desc receives the M6SET log tail
 // ("n=<count> target=WxH lru=<n> [max=WxH] [half=WxH]", absent entries omitted;
 // lru = how many of the 8 slots the M7 recent-size LRU contributed); callers
@@ -1053,6 +1320,11 @@ static DWORD BuildIddModeSet(IN ULONG targetW, IN ULONG targetH,
             LogWarning("M6SEAMLESS host %lux%lu NOT in set - seamless force will fail",
                 g_HostScreenWidth, g_HostScreenHeight);
     }
+
+    // Every monitor of dom0's layout is a mode its IDD monitor must offer (one shared list, ADR-display 4.6).
+    for (DWORD i = 0; i < g_LayoutCount; i++)
+        if (!IddModeSetAdd(modes, &count, g_Layout[i].W, g_Layout[i].H))
+            LogWarning("MONLAYOUT monitor %lu size %ldx%ld NOT in set", i, g_Layout[i].W, g_Layout[i].H);
 
     // a2. recently applied dom0 sizes (M7 LRU), most recent first, right after
     // the target: returning to one of them then needs no reload at all.
@@ -1458,6 +1730,9 @@ void ResolutionAdoptCurrent(void)
     if (g_ExactInFlight)
         return;
     if (g_EchoWindowEnd != 0 && GetTickCount64() < g_EchoWindowEnd)
+        return;
+    // dom0's layout in force: the screen is the monitors' bounding box, not the primary's mode.
+    if (g_LayoutCount > 1)
         return;
 
     DEVMODE current;
@@ -1875,12 +2150,202 @@ static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height)
     return ERROR_SUCCESS;
 }
 
+// How many Qubes IDD sources offer modes - one per monitor the driver has presented.
+static DWORD LayoutSourcesWithModes(void)
+{
+    DWORD n = 0;
+    for (DWORD i = 0; ; i++)
+    {
+        DISPLAY_DEVICEW dev;
+        ZeroMemory(&dev, sizeof(dev));
+        dev.cb = sizeof(dev);
+        if (!EnumDisplayDevicesW(NULL, i, &dev, 0))
+            break;
+        DWORD w = 0, h = 0;
+        if (IsQubesIddAdapter(dev.DeviceString) && AdapterHasModes(dev.DeviceName, &w, &h))
+            n++;
+    }
+    return n;
+}
+
+// After a reload the driver presents the monitors again within seconds (measured ~5 s on win10-mx and
+// win11-mx); 30 s keeps a 5x slower machine inside the bound. Missing them is a failure, said.
+static DWORD LayoutWaitSources(IN DWORD n)
+{
+    ULONGLONG deadline = GetTickCount64() + 30000;
+    DWORD have = 0;
+    while ((have = LayoutSourcesWithModes()) < n)
+    {
+        if (GetTickCount64() >= deadline)
+        {
+            LogError("MONLAYOUT the driver presented %lu of %lu monitors in 30 s", have, n);
+            return ERROR_TIMEOUT;
+        }
+        Sleep(250);
+    }
+    return ERROR_SUCCESS;
+}
+
+// Back to one monitor: the driver's list goes, the driver re-reads it, and the one-monitor path (the
+// caller's) sizes the desktop. Used when a layout cannot be applied and when the desktop leaves seamless.
+static void LayoutCollapse(void)
+{
+    if (g_LayoutCount == 0)
+        return;
+    g_LayoutCount = 0;
+    HKEY key;
+    if (ERROR_SUCCESS == RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG_QUBES_IDD_KEY, 0, KEY_SET_VALUE, &key))
+    {
+        RegDeleteValueW(key, REG_QUBES_IDD_MONITORS_VALUE);
+        RegCloseKey(key);
+    }
+    BOOL reloaded = QiddReloadModes();
+    LogInfo("MONLAYOUT collapsed to one monitor, driver reload %s", reloaded ? L"ok" : L"FAILED");
+    if (reloaded)
+        (void)LayoutWaitSources(1);
+}
+
+// dom0's layout, applied: ERROR_SUCCESS = its monitors are the desktop (g_Screen* = the host screen, their
+// bounding box); ERROR_NOT_SUPPORTED = no layout of two or more monitors, the caller's one-monitor path
+// runs (a single monitor still gets its physical size); any other error = logged, collapsed to one monitor.
+static DWORD ResolutionApplyMonitorLayout(IN ULONG hostW, IN ULONG hostH)
+{
+    QUBES_MONITOR l[QUBES_LAYOUT_MAX];
+    DWORD n = 0;
+    BOOL monitorsChanged = FALSE;
+
+    if (LayoutRead(l, &n) != ERROR_SUCCESS || !LayoutUsable(l, n, hostW, hostH))
+    {
+        LayoutCollapse();   // a layout in force that dom0 no longer sends goes, with its sizes
+        return ERROR_NOT_SUPPORTED;
+    }
+    if (n == 1)
+    {
+        LayoutCollapse();
+        if (LayoutWriteMonitors(l, 1, &monitorsChanged) == ERROR_SUCCESS && monitorsChanged)
+        {
+            LogInfo("MONLAYOUT one monitor, %lux%lu mm - the driver re-reads its size", l[0].WMm, l[0].HMm);
+            (void)QiddReloadModes();
+        }
+        return ERROR_NOT_SUPPORTED;
+    }
+
+    WCHAR before[IDD_MODES_CCH];
+    DWORD beforeCch;
+    AcquireSRWLockShared(&g_IddModeSetLock);
+    beforeCch = g_IddModeSetLastCch;
+    memcpy(before, g_IddModeSetLast, beforeCch * sizeof(WCHAR));
+    ReleaseSRWLockShared(&g_IddModeSetLock);
+
+    memcpy(g_Layout, l, n * sizeof(l[0]));
+    g_LayoutCount = n;
+    DWORD status = WriteIddModeSet(hostW, hostH);
+    if (status == ERROR_SUCCESS)
+        status = LayoutWriteMonitors(l, n, &monitorsChanged);
+    if (status == ERROR_SUCCESS)
+    {
+        AcquireSRWLockShared(&g_IddModeSetLock);
+        BOOL modesChanged = beforeCch != g_IddModeSetLastCch ||
+            memcmp(before, g_IddModeSetLast, beforeCch * sizeof(WCHAR)) != 0;
+        ReleaseSRWLockShared(&g_IddModeSetLock);
+        if (monitorsChanged || modesChanged || LayoutSourcesWithModes() < n)
+        {
+            LogInfo("MONLAYOUT %lu monitors: driver reload (monitors %s, modes %s)", n,
+                monitorsChanged ? L"changed" : L"same", modesChanged ? L"changed" : L"same");
+            status = QiddReloadModes() ? LayoutWaitSources(n) : ERROR_GEN_FAILURE;
+        }
+    }
+    if (status == ERROR_SUCCESS)
+        status = LayoutTopologyApply(l, n);
+    if (status != ERROR_SUCCESS)
+    {
+        LogError("MONLAYOUT %lu monitors NOT applied (0x%lx) - one monitor", n, status);
+        LayoutCollapse();
+        return status;
+    }
+
+    g_ScreenWidth = hostW;
+    g_ScreenHeight = hostH;
+    CfgWriteDword(NULL, REG_CONFIG_FULLSCREEN_WIDTH_VALUE, g_ScreenWidth, NULL);
+    CfgWriteDword(NULL, REG_CONFIG_FULLSCREEN_HEIGHT_VALUE, g_ScreenHeight, NULL);
+    WorkAreaApply();
+    for (DWORD i = 0; i < n; i++)
+        LogInfo("MONLAYOUT monitor %lu: %ldx%ld at %ld,%ld, %lux%lu mm", i, l[i].W, l[i].H, l[i].X, l[i].Y, l[i].WMm, l[i].HMm);
+    LogInfo("MONLAYOUT %lu monitors in force, desktop %lux%lu", n, hostW, hostH);
+    return ERROR_SUCCESS;
+}
+
+// Whether a window of w x h covers a whole screen: the guest desktop, or - with dom0's layout in force - any
+// one of its monitors (at least pct% of each side; pct 100 = that size or larger). Mode 1 (boot/logon/
+// shutdown, never mapped) and Mode 2 (an app filling the screen, dom0's gui-allow-fullscreen) are identified
+// by this size: on two monitors a LogonUI fills ONE monitor, not the desktop.
+BOOL ResolutionCoversMonitor(IN LONG w, IN LONG h, IN ULONG pct)
+{
+    if (g_ScreenWidth && g_ScreenHeight &&
+        (ULONGLONG)w * 100 >= (ULONGLONG)g_ScreenWidth * pct && (ULONGLONG)h * 100 >= (ULONGLONG)g_ScreenHeight * pct)
+        return TRUE;
+    for (DWORD i = 0; i < g_LayoutCount; i++)
+        if ((ULONGLONG)w * 100 >= (ULONGLONG)g_Layout[i].W * pct && (ULONGLONG)h * 100 >= (ULONGLONG)g_Layout[i].H * pct)
+            return TRUE;
+    return FALSE;
+}
+
+// Exactly one of dom0's monitors' size, with its layout in force.
+BOOL ResolutionIsMonitorSize(IN LONG w, IN LONG h)
+{
+    for (DWORD i = 0; i < g_LayoutCount; i++)
+        if (w == g_Layout[i].W && h == g_Layout[i].H)
+            return TRUE;
+    return FALSE;
+}
+
+// qubes.SetMonitorLayout signalled: dom0's monitors changed (or the GUI connected). The fresh layout is the
+// authority for the host screen - dom0 sends no new MSG_XCONF when a monitor is plugged, the Linux agent
+// resizes its screen from these same lines - so its bounding box becomes the host size, and the desktop is
+// re-applied through the one path every resolution change takes.
+void ResolutionMonitorLayoutChanged(void)
+{
+    QUBES_MONITOR l[QUBES_LAYOUT_MAX];
+    DWORD n = 0;
+    if (LayoutRead(l, &n) != ERROR_SUCCESS)
+        return;
+    LONG right = 0, bottom = 0;
+    for (DWORD i = 0; i < n; i++)
+    {
+        right = max(right, l[i].X + l[i].W);
+        bottom = max(bottom, l[i].Y + l[i].H);
+    }
+    if (!IS_RESOLUTION_VALID((ULONG)right, (ULONG)bottom))
+        return;
+    if ((ULONG)right != g_HostScreenWidth || (ULONG)bottom != g_HostScreenHeight)
+    {
+        LogInfo("MONLAYOUT host screen %lux%lu -> %ldx%ld (dom0's new layout)", g_HostScreenWidth, g_HostScreenHeight, right, bottom);
+        g_HostScreenWidth = (ULONG)right;
+        g_HostScreenHeight = (ULONG)bottom;
+    }
+    LogInfo("MONLAYOUT dom0 sent %lu monitor(s)", n);
+    if (g_SeamlessMode)
+        (void)RequestResolutionChange((LONG)right, (LONG)bottom, L"monitor-layout");
+}
+
 ULONG SetVideoMode(IN ULONG width, IN ULONG height, IN const WCHAR* source)
 {
     LogVerbose("%lu x %lu", width, height);
 
     // instrumentation (log-only): what was requested, before any snapping
     LogInfo("RESREQ %lux%lu src=%s", width, height, source);
+
+    // DOM0'S MONITORS (ADR-display 4.6): a seamless desktop at the host size is dom0's layout when it sent
+    // one of two or more monitors; any other desktop - the non-seamless window, or no layout - is one monitor.
+    if (g_SeamlessMode && width == g_HostScreenWidth && height == g_HostScreenHeight && QiddInterfacePresent())
+    {
+        if (ResolutionApplyMonitorLayout(width, height) == ERROR_SUCCESS)
+            return ERROR_SUCCESS;
+    }
+    else
+    {
+        LayoutCollapse();
+    }
 
     // dom0-sourced requests must never be snapped to a different mode:
     // exact size or keep the current one (see SetVideoModeExact)
