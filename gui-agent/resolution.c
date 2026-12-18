@@ -291,7 +291,7 @@ ULONG EnsureQubesIddSolo(void)
             if (!AdapterHasModes(dev.DeviceName, &probeW, &probeH))
                 continue;
             // With dom0's layout several IDD sources are attached: the PRIMARY one is the solo source, or
-            // the pass below would move the primary to monitor 2 (ADR-display 4.6).
+            // the pass below would move the primary to monitor 2 (ADR-display point 6).
             if (iddName[0] && pickedAttached &&
                 (iddIsPrimary || !(dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ||
                  !(dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)))
@@ -1027,7 +1027,7 @@ static void RecentSizeNote(IN ULONG w, IN ULONG h)
 }
 
 // ---------------------------------------------------------------------------------------------
-// DOM0'S MONITOR LAYOUT (owner 2026-12-18: "honor dom0 display configuration"; ADR-display 4.6).
+// DOM0'S MONITOR LAYOUT (owner 2026-12-18: "honor dom0 display configuration"; ADR-display point 6).
 // guest/set-monitor-layout.ps1 (qubes.SetMonitorLayout) stores dom0's lines "W H X Y W_MM H_MM" as
 // REG_MULTI_SZ HKLM\SOFTWARE\QubesIDD\Layout. The agent - the sole writer of the driver's lists - makes
 // one IDD monitor per line: 'Monitors' carries each physical size (the driver puts it in that monitor's
@@ -1346,7 +1346,7 @@ static DWORD BuildIddModeSet(IN ULONG targetW, IN ULONG targetH,
                 g_HostScreenWidth, g_HostScreenHeight);
     }
 
-    // Every monitor of dom0's layout is a mode its IDD monitor must offer (one shared list, ADR-display 4.6).
+    // Every monitor of dom0's layout is a mode its IDD monitor must offer (one shared list, ADR-display point 6).
     for (DWORD i = 0; i < g_LayoutCount; i++)
         if (!IddModeSetAdd(modes, &count, g_Layout[i].W, g_Layout[i].H))
             LogWarning("MONLAYOUT monitor %lu size %ldx%ld NOT in set", i, g_Layout[i].W, g_Layout[i].H);
@@ -2182,35 +2182,49 @@ static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height)
     return ERROR_SUCCESS;
 }
 
-// How many Qubes IDD sources offer modes - one per monitor the driver has presented.
-static DWORD LayoutSourcesWithModes(void)
+// Whether the Qubes IDD sources offer every layout monitor's size - as many sources offering a size as
+// layout monitors have it. A count of sources with modes is not enough: the sources of the monitors
+// BEFORE a reload have modes too, so a count returned at once and the topology could be applied to the
+// departing monitors.
+static BOOL LayoutSizesOffered(IN const QUBES_MONITOR* l, IN DWORD n)
 {
-    DWORD n = 0;
-    for (DWORD i = 0; ; i++)
+    WCHAR names[QUBES_LAYOUT_MAX * 2][CCHDEVICENAME];
+    DWORD sources = 0;
+    for (DWORD i = 0; sources < RTL_NUMBER_OF(names); i++)
     {
         DISPLAY_DEVICEW dev;
         ZeroMemory(&dev, sizeof(dev));
         dev.cb = sizeof(dev);
         if (!EnumDisplayDevicesW(NULL, i, &dev, 0))
             break;
-        DWORD w = 0, h = 0;
-        if (IsQubesIddAdapter(dev.DeviceString) && AdapterHasModes(dev.DeviceName, &w, &h))
-            n++;
+        if (IsQubesIddAdapter(dev.DeviceString))
+            StringCchCopyW(names[sources++], CCHDEVICENAME, dev.DeviceName);
     }
-    return n;
+    for (DWORD i = 0; i < n; i++)
+    {
+        DWORD want = 0, have = 0;
+        for (DWORD j = 0; j < n; j++)
+            if (l[j].W == l[i].W && l[j].H == l[i].H)
+                want++;
+        for (DWORD s = 0; s < sources; s++)
+            if (IsExactModeAvailableOn(names[s], (ULONG)l[i].W, (ULONG)l[i].H))
+                have++;
+        if (have < want)
+            return FALSE;
+    }
+    return TRUE;
 }
 
 // After a reload the driver presents the monitors again within seconds (measured ~5 s on win10-mx and
 // win11-mx); 30 s keeps a 5x slower machine inside the bound. Missing them is a failure, said.
-static DWORD LayoutWaitSources(IN DWORD n)
+static DWORD LayoutWaitSources(IN const QUBES_MONITOR* l, IN DWORD n)
 {
     ULONGLONG deadline = GetTickCount64() + 30000;
-    DWORD have = 0;
-    while ((have = LayoutSourcesWithModes()) < n)
+    while (!LayoutSizesOffered(l, n))
     {
         if (GetTickCount64() >= deadline)
         {
-            LogError("MONLAYOUT the driver presented %lu of %lu monitors in 30 s", have, n);
+            LogError("MONLAYOUT the driver did not offer the %lu monitors' sizes in 30 s", n);
             return ERROR_TIMEOUT;
         }
         Sleep(250);
@@ -2263,13 +2277,6 @@ static DWORD ResolutionApplyMonitorLayout(IN ULONG hostW, IN ULONG hostH)
         return ERROR_NOT_SUPPORTED;
     }
 
-    WCHAR before[IDD_MODES_CCH];
-    DWORD beforeCch;
-    AcquireSRWLockShared(&g_IddModeSetLock);
-    beforeCch = g_IddModeSetLastCch;
-    memcpy(before, g_IddModeSetLast, beforeCch * sizeof(WCHAR));
-    ReleaseSRWLockShared(&g_IddModeSetLock);
-
     memcpy(g_Layout, l, n * sizeof(l[0]));
     g_LayoutCount = n;
     DWORD status = WriteIddModeSet(hostW, hostH);
@@ -2277,15 +2284,18 @@ static DWORD ResolutionApplyMonitorLayout(IN ULONG hostW, IN ULONG hostH)
         status = LayoutWriteMonitors(l, n, &monitorsChanged);
     if (status == ERROR_SUCCESS)
     {
-        AcquireSRWLockShared(&g_IddModeSetLock);
-        BOOL modesChanged = beforeCch != g_IddModeSetLastCch ||
-            memcmp(before, g_IddModeSetLast, beforeCch * sizeof(WCHAR)) != 0;
-        ReleaseSRWLockShared(&g_IddModeSetLock);
-        if (monitorsChanged || modesChanged || LayoutSourcesWithModes() < n)
+        // NO RELOAD when the layout is already in force (ADR-display point 5: the boot path publishes
+        // without one - a boot reload was the #1 ACCESS_LOST trigger). Measured 2026-12-18 on win11-mx: every
+        // boot with a stored layout reloaded, because the mode-set comparison was against this process's own
+        // cache, empty at start. A reload is for a changed monitor list or a size the driver does not offer.
+        if (!monitorsChanged && LayoutConfigMatches(l, n, FALSE))
         {
-            LogInfo("MONLAYOUT %lu monitors: driver reload (monitors %s, modes %s)", n,
-                monitorsChanged ? L"changed" : L"same", modesChanged ? L"changed" : L"same");
-            status = QiddReloadModes() ? LayoutWaitSources(n) : ERROR_GEN_FAILURE;
+            LogInfo("MONLAYOUT %lu monitors already in force - no reload", n);
+        }
+        else if (monitorsChanged || !LayoutSizesOffered(l, n))
+        {
+            LogInfo("MONLAYOUT %lu monitors: driver reload (monitor list %s)", n, monitorsChanged ? L"changed" : L"same");
+            status = QiddReloadModes() ? LayoutWaitSources(l, n) : ERROR_GEN_FAILURE;
         }
     }
     if (status == ERROR_SUCCESS)
@@ -2368,7 +2378,7 @@ ULONG SetVideoMode(IN ULONG width, IN ULONG height, IN const WCHAR* source)
     // instrumentation (log-only): what was requested, before any snapping
     LogInfo("RESREQ %lux%lu src=%s", width, height, source);
 
-    // DOM0'S MONITORS (ADR-display 4.6): a seamless desktop at the host size is dom0's layout when it sent
+    // DOM0'S MONITORS (ADR-display point 6): a seamless desktop at the host size is dom0's layout when it sent
     // one of two or more monitors; any other desktop - the non-seamless window, or no layout - is one monitor.
     if (g_SeamlessMode && width == g_HostScreenWidth && height == g_HostScreenHeight && QiddInterfacePresent())
     {

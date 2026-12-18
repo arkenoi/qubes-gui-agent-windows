@@ -1016,7 +1016,7 @@ ULONG SendWindowMap(IN const WINDOW_DATA *windowData OPTIONAL)
                 return status;
         }
     }
-    // ...or exactly one of dom0's monitors, with its layout in force (ADR-display 4.6): the same request,
+    // ...or exactly one of dom0's monitors, with its layout in force (ADR-display point 6): the same request,
     // and dom0's gui-allow-fullscreen decides it the same way (fullscreen, else a maximize).
     else if (g_ScreenWidth == g_HostScreenWidth && g_ScreenHeight == g_HostScreenHeight &&
         ResolutionIsMonitorSize((LONG)windowData->Width, (LONG)windowData->Height))

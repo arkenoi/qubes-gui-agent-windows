@@ -18111,7 +18111,7 @@ static ULONG WINAPI WatchForEvents(void)
 
         if (monLayoutIdx >= 0 && (int)signaledEvent == monLayoutIdx)
         {
-            ResolutionMonitorLayoutChanged();   // dom0's monitors changed (ADR-display 4.6)
+            ResolutionMonitorLayoutChanged();   // dom0's monitors changed (ADR-display point 6)
             continue;
         }
 
