@@ -7880,7 +7880,7 @@ static BOOL g_SeamlessShadowsDone = FALSE;
 static BOOL ApplyGuestShadows(IN BOOL enable)
 {
     // While the session is going down, ApplySeamlessTweaks does not call this in seamless mode in either direction
-    // (docs/ADR-supervision.md item 2b, by mode), and the settle sweep skips its retry while launches are disarmed.
+    // (docs/ADR-supervision.md item 2b, by mode), and ShadowRetryPass skips its retry while launches are disarmed.
     if (SpawnHelperInSession(enable ? L"--set-shadows 1" : L"--set-shadows 0"))
     {
         // The same helper also turns client-area animation OFF in both directions (the toast
@@ -8252,10 +8252,10 @@ static void ApplySeamlessTweaks(IN BOOL seamless)
     if (refuse)
     {
         if (seamless)
-            g_SeamlessShadowsDone = FALSE;                  // the sweep resumes after a cancelled end
+            g_SeamlessShadowsDone = FALSE;                  // ShadowRetryPass resumes after a cancelled end
     }
     else if (seamless)
-        g_SeamlessShadowsDone = ApplyGuestShadows(FALSE);   // retried by the sweep until applied
+        g_SeamlessShadowsDone = ApplyGuestShadows(FALSE);   // retried by ShadowRetryPass until applied
     else
     {
         // "NOTHING TO RETRY" WAS A STATEMENT ABOUT THE LATCH, NOT ABOUT THE GUEST. The sweep's
@@ -9081,6 +9081,45 @@ BOOL DaemonSettleWorkPending(void)
     return pending;
 }
 
+// THE SEAMLESS SHADOW RETRY, ON A DEADLINE OF ITS OWN. The session-token disable at seamless entry normally succeeds on
+// the first try (the user is logged on before capture starts); this retry only runs in the narrow boot window where
+// seamless was entered before WTSQueryUserToken had a session, and self-clears on the first success.
+// BOUNDED, and loud when it gives up: a helper that persistently exits non-zero (missing binary, broken profile, a bug in
+// the helper itself) must not become a permanent process-spawn treadmill, so 30 attempts, 1 s apart, then QGASHADOWGIVEUP.
+// NOT WHILE HELPER LAUNCHES ARE DISARMED (the session going down, or this agent exiting - docs/ADR-supervision.md 2b): no
+// helper is launched into the ending session, no attempt is spent and no 3 s helper wait lands on this thread during the
+// end; a cancelled end resumes the retry where it stood.
+// IT USED TO RIDE DaemonSettleSweep, which runs only when the main loop's wait TIMES OUT - and nothing bounded that wait
+// while the retry was owed, so its "~1 Hz" held only while some other deadline happened to be armed. Measured 2026-12-19,
+// build 4.3.52.1896, win10-clean's first logon: attempt 1 at 00:50:34.590 (no usable session yet), attempt 2 at 00:53:01,
+// 146 s later, only because a toast's hold deadline timed the wait out; that helper's setting change landed in the toast's
+// slide-in, Windows destroyed the banner 266 ms after it appeared, unshown (QGATOASTUNSHOWN + QGATOASTCLAIM, the gate's two
+// undeclared errors), and seamless windows kept their DWM shadows for those 146 s. The loop now bounds its wait to the
+// due time and runs this pass on ANY wake once it is due, so a stream of other events cannot starve it either.
+static ULONGLONG g_ShadowRetryDue = 0;      // GetTickCount64() of the next attempt; 0 = at once
+
+static BOOL ShadowRetryOwed(void)
+{
+    return g_SeamlessMode && !g_SeamlessShadowsDone && g_ShadowAttempts < SHADOW_APPLY_MAX_ATTEMPTS && !HelpersDisarmed();
+}
+
+static void ShadowRetryPass(void)
+{
+    if (!ShadowRetryOwed() || GetTickCount64() < g_ShadowRetryDue)
+        return;
+    g_SeamlessShadowsDone = ApplyGuestShadows(FALSE);
+    if (g_SeamlessShadowsDone)
+        g_ShadowAttempts = 0;
+    else if (++g_ShadowAttempts >= SHADOW_APPLY_MAX_ATTEMPTS)
+        // dom0 renders the remaining DWM drop shadows as a grey border artefact; the helper's exit code is in the
+        // 'session helper' lines above.
+        LogError("QGASHADOWGIVEUP guest window shadows not disabled after %u attempts, not retrying: seamless "
+            L"windows keep their DWM drop shadows, the session helper never exited 0",
+            (unsigned)SHADOW_APPLY_MAX_ATTEMPTS);
+    else
+        g_ShadowRetryDue = GetTickCount64() + 1000;
+}
+
 // Timer-driven settle: everything the frame loop would do for a window once a daemon drive
 // ends, for the case where NO frame ever arrives to do it (a fully static desktop after a
 // drag - review finding: the settle was frame-gated, so held damage and the resting-place
@@ -9089,31 +9128,6 @@ BOOL DaemonSettleWorkPending(void)
 // overdraw beats indefinite staleness in this rare no-frames path.
 void DaemonSettleSweep(void)
 {
-    // Fallback shadow retry: the session-token disable at seamless entry normally succeeds on the
-    // first try (the user is logged on before capture starts). This only fires in the narrow boot
-    // window where seamless was entered before WTSQueryUserToken had a session - it self-clears on
-    // the first success, so it is not a perpetual poll.
-    // BOUNDED, and loud when it gives up. This retry is driven at ~1 Hz, so a helper that
-    // persistently exits non-zero (missing binary, broken profile, a bug in the helper itself)
-    // turned into a permanent process-spawn treadmill: one CreateProcessAsUser and one WARN every
-    // second, for the life of the session, while the log said only "will retry". Retrying for ever
-    // is not a defined outcome - it is the same limbo as a wait with no terminal state.
-    // NOT WHILE HELPER LAUNCHES ARE DISARMED (the session going down, or this agent exiting - docs/ADR-supervision.md
-    // 2b): the pass is skipped, so no helper is launched into the ending session, no attempt is spent and no 3 s
-    // helper wait lands on this thread during the end; a cancelled end resumes the retry where it stood.
-    if (g_SeamlessMode && !g_SeamlessShadowsDone && g_ShadowAttempts < SHADOW_APPLY_MAX_ATTEMPTS &&
-        !HelpersDisarmed())
-    {
-        g_SeamlessShadowsDone = ApplyGuestShadows(FALSE);
-        if (g_SeamlessShadowsDone)
-            g_ShadowAttempts = 0;
-        else if (++g_ShadowAttempts >= SHADOW_APPLY_MAX_ATTEMPTS)
-            // dom0 renders the remaining DWM drop shadows as a grey border artefact; the helper's exit code is in the
-            // 'session helper' lines above.
-            LogError("QGASHADOWGIVEUP guest window shadows not disabled after %u attempts, not retrying: seamless "
-                L"windows keep their DWM drop shadows, the session helper never exited 0",
-                (unsigned)SHADOW_APPLY_MAX_ATTEMPTS);
-    }
 
     if (g_InputDragWindow && g_InputDragLastEventTick != 0 &&
         GetTickCount() - g_InputDragLastEventTick > INPUT_DRAG_STUCK_MS)
@@ -17728,6 +17742,15 @@ static ULONG WINAPI WatchForEvents(void)
         if (waitTimeout == INFINITE && g_VchanClientConnected && DaemonSettleWorkPending())
             waitTimeout = 100;
 
+        // The seamless shadow retry's own deadline (ShadowRetryPass): armed only while the retry is owed.
+        if (g_VchanClientConnected && ShadowRetryOwed())
+        {
+            ULONGLONG nowShadow = GetTickCount64();
+            DWORD toShadow = (g_ShadowRetryDue > nowShadow) ? (DWORD)(g_ShadowRetryDue - nowShadow) : 0;
+            if (waitTimeout == INFINITE || toShadow < (DWORD)waitTimeout)
+                waitTimeout = toShadow;
+        }
+
         // A DEFERRED NON-SEAMLESS SWITCH reports itself every 3 s while it is stuck (QGAFSSTALL, below the switch). That
         // report rode the 1 s cap; it is a failure state, so it keeps a bounded deadline of its own - armed only while
         // the switch is pending (rest-zero S4).
@@ -18062,6 +18085,9 @@ static ULONG WINAPI WatchForEvents(void)
         // fall through - the capture-retry logic after the switch also keys on timeouts).
         if (WAIT_TIMEOUT == signaledEvent && g_VchanClientConnected)
             DaemonSettleSweep();
+        // On ANY wake once due - not only on a timeout, which a stream of other events can keep from ever happening.
+        if (g_VchanClientConnected)
+            ShadowRetryPass();
         // A held window's starve report fell due with no frame walk to read it (ADR-capture 33 item 5): one more consume
         // pass re-reads every hold and reports the one past its bound. The secure-desktop report needs nothing here:
         // the loop observes the input desktop on every wake below.
