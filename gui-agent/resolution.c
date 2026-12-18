@@ -1030,8 +1030,8 @@ static void RecentSizeNote(IN ULONG w, IN ULONG h)
 // DOM0'S MONITOR LAYOUT (owner 2026-12-18: "honor dom0 display configuration"; ADR-display point 6).
 // guest/set-monitor-layout.ps1 (qubes.SetMonitorLayout) stores dom0's lines "W H X Y W_MM H_MM" as
 // REG_MULTI_SZ HKLM\SOFTWARE\QubesIDD\Layout. The agent - the sole writer of the driver's lists - makes
-// one IDD monitor per line: 'Monitors' carries each physical size (the driver puts it in that monitor's
-// EDID), 'Modes' carries each size, and SetDisplayConfig places each monitor at dom0's position.
+// one IDD monitor per line: 'Monitors' carries one entry per monitor (its physical size is withheld - see
+// LayoutWriteMonitors), 'Modes' carries each size, and SetDisplayConfig places each monitor at dom0's position.
 // Measured on win10-mx (findings/idd.md, LAYOUT PLACEMENT): a target's connectorInstance is the driver's
 // connector index, which is the layout line; two SetDisplayConfig calls - activate, then place - held.
 #define REG_QUBES_IDD_LAYOUT_VALUE    L"Layout"
@@ -1107,9 +1107,14 @@ static BOOL LayoutUsable(IN const QUBES_MONITOR* l, IN DWORD n, IN ULONG hostW, 
     return TRUE;
 }
 
-// 'Monitors' = one "WIDTH_MMxHEIGHT_MM" per layout line, in line order (connector i = line i).
+// 'Monitors' = one "WIDTH_MMxHEIGHT_MM" per monitor (connector i = layout line i).
 // *changed reports whether the driver's monitor set must be re-read.
-static DWORD LayoutWriteMonitors(IN const QUBES_MONITOR* l, IN DWORD n, OUT BOOL* changed)
+// Every size is written 0x0 (undefined): dom0's millimetres are not a panel's. qvm-start-daemon rounds the screen's DPI
+// to 96, 150, 200 or 300 and sends the size computed from that, so they encode a DPI. Windows reads a size as a panel
+// and picks its own recommended scale from the diagonal - measured 2026-12-18 on win11-mx: 5120x1440 at 1354x381 mm
+// (96 DPI) gave 200%, 3840x1440 at 1016x381 mm gave 200%, 2560x1440 at 677x381 mm gave 100%, and 0x0 gave 100%, the
+// scale every guest had before the layout. Count and positions are dom0's; the size is withheld.
+static DWORD LayoutWriteMonitors(IN DWORD n, OUT BOOL* changed)
 {
     WCHAR want[QUBES_LAYOUT_MAX * 24 + 2] = { 0 };
     WCHAR have[QUBES_LAYOUT_MAX * 24 + 2] = { 0 };
@@ -1117,7 +1122,7 @@ static DWORD LayoutWriteMonitors(IN const QUBES_MONITOR* l, IN DWORD n, OUT BOOL
     *changed = FALSE;
     for (DWORD i = 0; i < n; i++)
     {
-        if (FAILED(StringCchPrintfW(want + used, RTL_NUMBER_OF(want) - used - 1, L"%lux%lu", l[i].WMm, l[i].HMm)))
+        if (FAILED(StringCchPrintfW(want + used, RTL_NUMBER_OF(want) - used - 1, L"%lux%lu", 0ul, 0ul)))
             return ERROR_INSUFFICIENT_BUFFER;
         used += (DWORD)wcslen(want + used) + 1;
     }
@@ -2266,26 +2271,18 @@ static void LayoutCollapse(void)
 
 // dom0's layout, applied: ERROR_SUCCESS = its monitors are the desktop (g_Screen* = the host screen, their
 // bounding box); ERROR_NOT_SUPPORTED = no layout of two or more monitors, the caller's one-monitor path
-// runs (a single monitor still gets its physical size); any other error = logged, collapsed to one monitor.
+// runs; any other error = logged, collapsed to one monitor.
 static DWORD ResolutionApplyMonitorLayout(IN ULONG hostW, IN ULONG hostH)
 {
     QUBES_MONITOR l[QUBES_LAYOUT_MAX];
     DWORD n = 0;
     BOOL monitorsChanged = FALSE;
 
-    if (LayoutRead(l, &n) != ERROR_SUCCESS || !LayoutUsable(l, n, hostW, hostH))
+    // One monitor is the driver's default (no 'Monitors' value, sizes withheld - LayoutWriteMonitors): nothing to
+    // publish, so the first boot after an upgrade reloads nothing.
+    if (LayoutRead(l, &n) != ERROR_SUCCESS || !LayoutUsable(l, n, hostW, hostH) || n == 1)
     {
-        LayoutCollapse();   // a layout in force that dom0 no longer sends goes, with its sizes
-        return ERROR_NOT_SUPPORTED;
-    }
-    if (n == 1)
-    {
-        LayoutCollapse();
-        if (LayoutWriteMonitors(l, 1, &monitorsChanged) == ERROR_SUCCESS && monitorsChanged)
-        {
-            LogInfo("MONLAYOUT one monitor, %lux%lu mm - the next apply reloads the driver", l[0].WMm, l[0].HMm);
-            g_LayoutForceObtain = TRUE;
-        }
+        LayoutCollapse();   // a layout in force that dom0 no longer sends goes, with its monitor list
         return ERROR_NOT_SUPPORTED;
     }
 
@@ -2293,7 +2290,7 @@ static DWORD ResolutionApplyMonitorLayout(IN ULONG hostW, IN ULONG hostH)
     g_LayoutCount = n;
     DWORD status = WriteIddModeSet(hostW, hostH);
     if (status == ERROR_SUCCESS)
-        status = LayoutWriteMonitors(l, n, &monitorsChanged);
+        status = LayoutWriteMonitors(n, &monitorsChanged);
     if (status == ERROR_SUCCESS)
     {
         // NO RELOAD when the layout is already in force (ADR-display point 5: the boot path publishes
