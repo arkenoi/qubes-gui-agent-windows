@@ -1048,6 +1048,9 @@ typedef struct _QUBES_MONITOR
 // monitor, the path every guest took before 2026-12-18.
 static QUBES_MONITOR g_Layout[QUBES_LAYOUT_MAX];
 static DWORD g_LayoutCount = 0;
+// The driver's monitor list changed while the one-monitor path runs: its next exact apply reloads the
+// driver even when the target mode is already offered (it is, from the layout's own mode set).
+static BOOL g_LayoutForceObtain = FALSE;
 
 static DWORD LayoutRead(OUT QUBES_MONITOR* out, OUT DWORD* count)
 {
@@ -1166,6 +1169,49 @@ static LONG LayoutTargetConnector(IN const DISPLAYCONFIG_PATH_INFO* path)
     return (LONG)tn.connectorInstance;
 }
 
+// Whether exactly the layout's monitors are active, each at its size and position. say: log what differs
+// (the readback after an apply; the pre-check before one stays quiet).
+static BOOL LayoutConfigMatches(IN const QUBES_MONITOR* l, IN DWORD n, IN BOOL say)
+{
+    DISPLAYCONFIG_PATH_INFO* paths = NULL;
+    DISPLAYCONFIG_MODE_INFO* modes = NULL;
+    UINT32 np = 0, nm = 0;
+    BOOL match = TRUE;
+    LONG rc = LayoutQueryConfig(QDC_ONLY_ACTIVE_PATHS, &paths, &np, &modes, &nm);
+    if (rc != ERROR_SUCCESS || np != n)
+    {
+        if (say)
+            LogError("MONLAYOUT readback: rc=%ld, %u active path(s) for %lu monitor(s)", rc, np, n);
+        match = FALSE;
+        goto end;
+    }
+    for (UINT32 i = 0; i < np && match; i++)
+    {
+        LONG li = LayoutTargetConnector(&paths[i]);
+        UINT32 smi = paths[i].sourceInfo.modeInfoIdx;
+        if (li < 0 || (DWORD)li >= n || smi >= nm || modes[smi].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+        {
+            if (say)
+                LogError("MONLAYOUT readback: active path %u is not one of the layout monitors (connector %ld)", i, li);
+            match = FALSE;
+            break;
+        }
+        const DISPLAYCONFIG_SOURCE_MODE* sm = &modes[smi].sourceMode;
+        if (sm->width != (UINT32)l[li].W || sm->height != (UINT32)l[li].H ||
+            sm->position.x != l[li].X || sm->position.y != l[li].Y)
+        {
+            if (say)
+                LogError("MONLAYOUT readback: monitor %ld is %ux%u@%ld,%ld, wanted %ldx%ld@%ld,%ld", li,
+                    sm->width, sm->height, sm->position.x, sm->position.y, l[li].W, l[li].H, l[li].X, l[li].Y);
+            match = FALSE;
+        }
+    }
+end:
+    free(paths);
+    free(modes);
+    return match;
+}
+
 // One ACTIVE path per layout line (target = that connector's monitor, source = a free source of the same
 // adapter), every other path - the VGA - left out; then each source mode sized and placed; then read back:
 // SDC_ALLOW_CHANGES may substitute a mode and still return 0, so the exact sizes and positions are checked.
@@ -1177,6 +1223,10 @@ static DWORD LayoutTopologyApply(IN const QUBES_MONITOR* l, IN DWORD n)
     DISPLAYCONFIG_PATH_INFO chosen[QUBES_LAYOUT_MAX];
     UINT32 np = 0, nm = 0;
     DWORD status = ERROR_SUCCESS;
+
+    // Already in force (a repeated XCONF, the same layout re-sent): applying it again would blink every monitor.
+    if (LayoutConfigMatches(l, n, FALSE))
+        return ERROR_SUCCESS;
 
     LONG rc = LayoutQueryConfig(QDC_ALL_PATHS, &paths, &np, &modes, &nm);
     if (rc != ERROR_SUCCESS)
@@ -1256,33 +1306,8 @@ static DWORD LayoutTopologyApply(IN const QUBES_MONITOR* l, IN DWORD n)
         goto end;
     }
 
-    free(paths); free(modes);
-    rc = LayoutQueryConfig(QDC_ONLY_ACTIVE_PATHS, &paths, &np, &modes, &nm);
-    if (rc != ERROR_SUCCESS || np != n)
-    {
-        LogError("MONLAYOUT readback: rc=%ld, %u active path(s) for %lu monitor(s)", rc, np, n);
-        status = rc != ERROR_SUCCESS ? (DWORD)rc : ERROR_INVALID_DATA;
-        goto end;
-    }
-    for (UINT32 i = 0; i < np; i++)
-    {
-        LONG li = LayoutTargetConnector(&paths[i]);
-        UINT32 smi = paths[i].sourceInfo.modeInfoIdx;
-        if (li < 0 || (DWORD)li >= n || smi >= nm)
-        {
-            status = ERROR_INVALID_DATA;
-            goto end;
-        }
-        const DISPLAYCONFIG_SOURCE_MODE* sm = &modes[smi].sourceMode;
-        if (sm->width != (UINT32)l[li].W || sm->height != (UINT32)l[li].H ||
-            sm->position.x != l[li].X || sm->position.y != l[li].Y)
-        {
-            LogError("MONLAYOUT readback: monitor %ld is %ux%u@%ld,%ld, wanted %ldx%ld@%ld,%ld", li,
-                sm->width, sm->height, sm->position.x, sm->position.y, l[li].W, l[li].H, l[li].X, l[li].Y);
-            status = ERROR_INVALID_DATA;
-            goto end;
-        }
-    }
+    if (!LayoutConfigMatches(l, n, TRUE))
+        status = ERROR_INVALID_DATA;
 end:
     free(paths);
     free(modes);
@@ -1867,7 +1892,11 @@ static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height)
     // limiter waits, the desktop is still at the PREVIOUS target and must keep
     // streaming to dom0. Arming first would make ResolutionShouldAnnounceGeometry
     // hold every frame for the length of the wait (visible freeze).
-    BOOL needObtain = !IsExactModeAvailable(width, height);
+    BOOL forced = g_LayoutForceObtain;
+    g_LayoutForceObtain = FALSE;
+    BOOL needObtain = forced || !IsExactModeAvailable(width, height);
+    if (forced)
+        LogInfo("MONLAYOUT obtain forced: the driver's monitor list changed");
     if (needObtain)
     {
         // A reload is unavoidable, so it is now legal to spend time spacing it
@@ -1876,7 +1905,8 @@ static ULONG SetVideoModeExact(IN ULONG width, IN ULONG height)
         // The wait is long enough that a reload issued just before this request
         // (the boot publish, or a preceding obtain) may have landed meanwhile;
         // re-check rather than force a topology change nobody needs any more.
-        needObtain = !IsExactModeAvailable(width, height);
+        // A forced obtain is needed whatever the mode list says (the monitor list changed).
+        needObtain = forced || !IsExactModeAvailable(width, height);
         if (!needObtain)
             LogInfo("M7THROTTLE mode became available while waiting - no reload");
         // latest-wins still holds across the wait: a newer dom0 request has
@@ -2186,8 +2216,11 @@ static DWORD LayoutWaitSources(IN DWORD n)
     return ERROR_SUCCESS;
 }
 
-// Back to one monitor: the driver's list goes, the driver re-reads it, and the one-monitor path (the
-// caller's) sizes the desktop. Used when a layout cannot be applied and when the desktop leaves seamless.
+// Back to one monitor: the driver's monitor list goes and the one-monitor path (the caller's) sizes the
+// desktop, its own obtain reload re-reading both lists. NOT a reload here: measured 2026-12-18 on win11-mx,
+// a collapse reload, a one-monitor-size reload and the obtain's reload back to back left the desktop at
+// 1920x1080 - a monitor arriving from an earlier reload after the exact apply had landed at 5120x1440.
+// Used when a layout cannot be applied and when the desktop leaves seamless.
 static void LayoutCollapse(void)
 {
     if (g_LayoutCount == 0)
@@ -2199,10 +2232,8 @@ static void LayoutCollapse(void)
         RegDeleteValueW(key, REG_QUBES_IDD_MONITORS_VALUE);
         RegCloseKey(key);
     }
-    BOOL reloaded = QiddReloadModes();
-    LogInfo("MONLAYOUT collapsed to one monitor, driver reload %s", reloaded ? L"ok" : L"FAILED");
-    if (reloaded)
-        (void)LayoutWaitSources(1);
+    g_LayoutForceObtain = TRUE;
+    LogInfo("MONLAYOUT collapsing to one monitor - the next apply reloads the driver");
 }
 
 // dom0's layout, applied: ERROR_SUCCESS = its monitors are the desktop (g_Screen* = the host screen, their
@@ -2224,8 +2255,8 @@ static DWORD ResolutionApplyMonitorLayout(IN ULONG hostW, IN ULONG hostH)
         LayoutCollapse();
         if (LayoutWriteMonitors(l, 1, &monitorsChanged) == ERROR_SUCCESS && monitorsChanged)
         {
-            LogInfo("MONLAYOUT one monitor, %lux%lu mm - the driver re-reads its size", l[0].WMm, l[0].HMm);
-            (void)QiddReloadModes();
+            LogInfo("MONLAYOUT one monitor, %lux%lu mm - the next apply reloads the driver", l[0].WMm, l[0].HMm);
+            g_LayoutForceObtain = TRUE;
         }
         return ERROR_NOT_SUPPORTED;
     }
