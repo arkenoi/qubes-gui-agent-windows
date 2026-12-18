@@ -88,16 +88,6 @@ DWORD g_ScreenWidth;
 
 BOOL g_VchanClientConnected = FALSE;
 BOOL g_SeamlessMode = TRUE;
-// Allow fullscreen-sized guest windows in seamless mode. Default FALSE = deny any window that
-// spans the whole guest screen (the boot/shutdown "flash" is such a window mapping transiently
-// during the seamless transition; identified by SIZE, not class - see ShouldAcceptWindow).
-// TRUE = allow non-override fullscreen windows (opt-in for anyone who wants a fullscreen app
-// in seamless). Override-redirect fullscreen is NEVER mapped regardless (owner design). Set by
-// the dom0 feature service.gui-fullscreen (or the guest registry ShowFullscreenScreen DWORD),
-// read once in Init. Does NOT touch true fullscreen MODE (dom0 fullscreens the window), which
-// maps window 0 directly and does not go through ShouldAcceptWindow.
-BOOL g_ShowFullscreenScreen = FALSE;
-
 // GetTickCount64 of the last return to the Default desktop (0 = not yet this process). Mode 1 in
 // ShouldAcceptWindow uses it: the logon surfaces do not all disappear at the instant the desktop
 // switches, so fullscreen-sized windows stay denied for a moment afterwards.
@@ -474,7 +464,7 @@ static volatile ULONGLONG g_MainLoopWakeTick = 0;
 // The anti-takeover property is NOT weakened: it is enforced by the geometry guard below, which
 // is deliberately independent of any feature and shrinks the desktop before window 0 can be
 // mapped. Mode 1 (LogonUI) stays refused unconditionally, and Mode 2 (borderless fullscreen APP
-// windows) stays gated by service.gui-fullscreen. Jev: design E 0.74, safety_preserved 0.77.
+// windows) is dom0's gui-allow-fullscreen since 2026-12-18. Jev: design E 0.74, safety_preserved 0.77.
 //
 // HONEST RESIDUAL, recorded rather than glossed: Jev split 0.48 on whether tying the grant to a
 // device lifetime is genuinely different from the forbidden "grant on demand" runtime flip, or
@@ -8386,13 +8376,12 @@ static BOOL RestoreWindowOpenedMaximized(IN const WINDOW_DATA* entry)
 // Called from UpdateWindowData with g_csWatchedWindows held, like the minimize flag beside it.
 static void RequestDom0Maximize(IN WINDOW_DATA* entry)
 {
-    // Mode 2 (service.gui-fullscreen) keeps a screen-sized window's fullscreen to its own gate (ADR-windows 2, 18 point 5).
-    if (!g_SeamlessMode || g_ShowFullscreenScreen || entry->IsOverrideRedirect || entry->Synthesized || !entry->IsVisible ||
+    if (!g_SeamlessMode || entry->IsOverrideRedirect || entry->Synthesized || !entry->IsVisible ||
         entry->IsIconic || !entry->CreateSent || entry->DeletePending || entry->RecreatePending ||
         (entry->Style & WS_CHILD) || ShellSurfaceKind(entry) != ShellSurfaceNone)
         return;
     // Captioned windows only - WS_CAPTION, or the caption seamless mode stripped. A borderless window filling the
-    // screen stays under the Mode 2 gate (ADR-windows 2), untouched by this.
+    // screen already asked dom0 at its map (WINDOW_FLAG_FULLSCREEN, ShouldAcceptWindow's Mode 2), untouched by this.
     if ((entry->Style & WS_CAPTION) != WS_CAPTION && !entry->CaptionWasStripped)
         return;
     const BOOL set = !entry->Dom0Maximized;
@@ -10133,8 +10122,8 @@ ULONG SetSeamlessMode(IN BOOL seamlessMode, IN BOOL forceUpdate)
     LogVerbose("start");
     LogDebug("Seamless mode changing to %d", seamlessMode);
 
-    // Whole-screen fullscreen MODE (window 0) is feature-gated: a switch OUT of seamless maps
-    // window 0 via SendWindowMap(NULL) below, so refuse it unless service.gui-fullscreen is on.
+    // Whole-screen fullscreen MODE (window 0): a switch OUT of seamless maps window 0 via
+    // SendWindowMap(NULL) below. It was once refused unless service.gui-fullscreen was on (retired).
     // NOTE: this is NOT the boot/shutdown screen path - that turned out to be per-window LogonUI
     // (handled UNCONDITIONALLY in ShouldAcceptWindow, class "LogonUI"). This gate only governs
     // the intentional whole-screen fullscreen mode (dom0 fullscreens the qube window), which is
@@ -11154,7 +11143,7 @@ BOOL ShouldAcceptWindow(IN const WINDOW_DATA *data)
 
     // FULLSCREEN-SIZED PER-WINDOW GATE (owner design 2026-08-19) - MODE 2 of 2: a normal APP
     // window that happens to span the whole guest screen. Conditionally allowed: mapped only
-    // when service.gui-fullscreen is on. Identified by SIZE (>=99% of the guest screen), not
+    // when dom0 asks for it (2026-12-18: always mapped, see below). Identified by SIZE (>=99% of the guest screen), not
     // class. Two rules:
     //   - override-redirect + fullscreen -> NEVER map (a splash/overlay; unconditional, even
     //     with the feature on).
@@ -11199,29 +11188,15 @@ BOOL ShouldAcceptWindow(IN const WINDOW_DATA *data)
                 ShellWindowNow() ? 1 : 0, g_OnSecureDesktop ? 1 : 0);
             return FALSE;
         }
-        // A WINDOWED fullscreen (a maximized normal app - it has a title bar / WS_CAPTION) is
-        // ALWAYS allowed: it is just a large normal window (owner refinement 2026-08-19).
-        // Only a BORDERLESS true-fullscreen (no caption - a game/video/presentation that takes
-        // over the whole screen) is the feature-gated MODE 2. NOTE: many normal apps (Edge,
-        // Explorer, UWP) carry WS_CAPTION while painting their own header (main.c ~1757), which
-        // is exactly what we want - they count as windowed and are always allowed.
-        // FI_GATE_MODE2 reproduces, as a registry value on ONE binary, the defect that
-        // diag/sg2-mode2-gate-removed reproduced by building a second one (2026-08-31).
-        // ...AND A CAPTION WE TOOK OURSELVES STILL COUNTS AS ONE. ADR-windows section 9's seamless
-        // tweak removes WS_CAPTION from guest windows (default on since 4.3.21), so the maximized app
-        // that section 2 calls ALWAYS ALLOWED is accepted on one pass, stripped by us, and then has no
-        // caption left for this test to read: measured on win11-acc at DEBUG, 2026-11-01 10:27:51,
-        // hwnd 0x70094 went style 0x14CF0000 -> 0x140F0000 and was DESTROYed 300 ms after it was
-        // announced - the user watched a window appear and vanish. CaptionWasStripped is the field
-        // that means WE took it; CaptionHidden is also set for a window deliberately LEFT ALONE (an
-        // own-frame app), so reading that one would wave a genuinely borderless window through.
-        if (!FiGateOff(FI_GATE_MODE2) && !(data->Style & WS_CAPTION) && !data->CaptionWasStripped &&
-            !g_ShowFullscreenScreen)
-        {
-            LogDebug("0x%x: borderless fullscreen (class %s, %ux%u, style 0x%08x) hidden (set service.gui-fullscreen to allow)",
-                data->Handle, data->Class, data->Width, data->Height, data->Style);
-            return FALSE;
-        }
+        // MODE 2 IS DOM0'S, ONE SETTING (owner 2026-12-18: "you should a) merge two settings"). A
+        // borderless app window filling the guest screen (a game, a video, a presentation) used to be
+        // hidden unless the guest-side service.gui-fullscreen was on - a second switch beside dom0's
+        // own gui-allow-fullscreen, which the user cannot tell apart from it. It is mapped now like
+        // any window; being screen-sized, its map carries WINDOW_FLAG_FULLSCREEN (SendWindowMap), and
+        // dom0 alone decides: fullscreen where gui-allow-fullscreen allows it, otherwise gui-daemon
+        // turns the request into a window-manager maximize on the monitor it is on (xside.c
+        // handle_window_flags). Mode 1 above - the boot/logon/shutdown phase - stays refused whatever
+        // either setting says.
     }
 
     // START IN SEAMLESS MODE (docs/ADR-windows.md sections 7 and 11). With SeamlessStart=1, the
@@ -15497,7 +15472,7 @@ static BOOL ObserveInputDesktop(IN const WCHAR* wake)
     // override-redirect. This is what makes a guest that does not log itself in reachable
     // at all: measured 2026-08-28, autologon off meant 0 windows mapped and no password box
     // anywhere (forum posts 98/101; upstream QWT shows the sign-in screen and defaults to
-    // this mode). Entering non-seamless still requires service.gui-fullscreen - a guest
+    // this mode). Entering non-seamless is dom0's call (qubes.SetGuiMode) - a guest
     // cannot put itself into this mode unasked.
     //
     // SAY SO WHEN THE FREEZE IS NOT TRANSIENT (2026-08-28). At boot the agent starts on
@@ -15739,8 +15714,7 @@ static BOOL ObserveInputDesktop(IN const WCHAR* wake)
             const BOOL autoArmed = (s_Al == AL_OK || s_Al == AL_FIXED);
             // A few seconds of this at boot is normal (autologon). Persisting means the guest waits at the
             // Windows sign-in or lock screen, which SEAMLESS mode never shows: arm autologon in the guest, or
-            // switch the qube to the windowed desktop (qvm-features <vm> service.gui-fullscreen 1, then
-            // qubes.SetGuiMode FULLSCREEN), where the sign-in screen is shown inside the bounded window.
+            // switch the qube to the windowed desktop (qubes.SetGuiMode FULLSCREEN), where the sign-in screen is shown inside the bounded window.
             // dom0 is shown nothing until the secure desktop goes away.
             LogWarning("QGADESKSTUCK on the secure desktop '%s' for %I64u s, nothing shown until it goes away, PATH: %s "
                 L"(consent-window=%d logonui-window=%d PromptOnSecureDesktop=%s autologon=%s console-user=%d shell-seen=%d)",
@@ -19519,30 +19493,9 @@ static ULONG Init(void)
     }
     NotifHoldPublishMode();   // the records section was created above with the default; publish the real mode
 
-    // Boot/shutdown full-desktop "flash" gate. See g_ShowFullscreenScreen above and the
-    // class-based reject in ShouldAcceptWindow(). Default hidden; opt-in via the dom0 feature
-    // service.gui-fullscreen (guest qubesdb /qubes-service/gui-fullscreen) or the guest-local
-    // ShowFullscreenScreen registry DWORD - same dom0-owned pattern as enableWinKey (perf.c),
-    // dom0 wins over the registry base. Read once here in Init.
-    {
-        DWORD showFs = 0;
-        (void)CfgReadDword(moduleName, REG_CONFIG_SHOW_FS_VALUE, &showFs, NULL); // absent -> 0 (hidden)
-        g_ShowFullscreenScreen = (showFs != 0);
-        {
-            // `service.`-prefixed features are exported into the guest qubesdb as
-            // /qubes-service/<name>; dom0 wins over the registry base. Absent -> keep base;
-            // a FAILED read aborts Init (ReadServiceGate) rather than silently keeping it.
-            char *v = ReadServiceGate(initQdb, "/qubes-service/gui-fullscreen", &gateReadFailed);
-            if (v)
-            {
-                g_ShowFullscreenScreen = (v[0] != '0'); // any non-'0' shows; "0" hides
-                free(v); // match perf.c's qubesdb-read convention (same binary, proven)
-            }
-            if (gateReadFailed) { qdb_close(initQdb); return ERROR_GEN_FAILURE; }
-        }
-        LogInfo("QGAFSFLASH show full-desktop at boot/shutdown: %s",
-            g_ShowFullscreenScreen ? L"on (opt-in)" : L"off (default, hidden)");
-    }
+    // service.gui-fullscreen (and the guest-local ShowFullscreenScreen DWORD) is RETIRED, owner 2026-12-18
+    // "you should a) merge two settings": the one fullscreen setting is dom0's gui-allow-fullscreen
+    // (ShouldAcceptWindow, Mode 2). Neither is read; a value still set is inert.
 
     // UAC FROM DOM0 (owner design 2026-08-27), deliberately ONE knob:
     //
@@ -19681,8 +19634,8 @@ static ULONG Init(void)
     // request back to seamless ("QGAFSFLASH fullscreen mode refused"), so the desktop image can
     // never be needed and the grant can never be missed. With it on, the guest keeps the grant
     // it may be asked for - no runtime flip, no window where dom0 asks for a desktop we have
-    // no longer granted. g_ShowFullscreenScreen is resolved above, before this point.
-    // The feature no longer decides this. It used to: a guest with service.gui-fullscreen on
+    // no longer granted.
+    // The feature no longer decides this (and is itself retired, 2026-12-18). It used to: a guest with service.gui-fullscreen on
     // kept the grant live from Init because it "can be asked for the whole-desktop window", and
     // a guest without it could never enter non-seamless at all. That made the switch refusable
     // for a reason the user could not see. The grant now follows the MODE (see
@@ -19691,9 +19644,6 @@ static ULONG Init(void)
     // on the switch - which is the point.
     // The grant is no longer held from start even with the feature on - it follows the mode (above). "Active"
     // means a seamless-only guest, where dom0 renders exclusively from per-window grants.
-    if (g_NoScreenGrant && g_ShowFullscreenScreen)
-        // It stays armed with service.gui-fullscreen on: the desktop grant is made when the monitor is plugged.
-        LogInfo("P2NOGRANT armed, desktop shared only once the monitor is plugged");
     if (g_NoScreenGrant)
         // dom0 gets per-window grants only; the window-0 dump is suppressed too.
         LogInfo("P2NOGRANT active, desktop framebuffer stays ungranted, windows only");

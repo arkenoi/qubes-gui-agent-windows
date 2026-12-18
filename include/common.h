@@ -54,12 +54,6 @@
 // ON, paths that need dom0 to read the screen image (non-seamless window 0, the daemon-side
 // legacy slice for unattached windows) render border-only. See DESIGN-pure-per-window.md P2.
 #define REG_CONFIG_NO_SCREEN_GRANT_VALUE    L"SeamlessNoScreenGrant"
-// Allow fullscreen-sized windows in seamless mode (DWORD, default 0 = deny). Denying them
-// hides the boot/shutdown full-desktop "flash" (a fullscreen window mapped during the seamless
-// transition; override-redirect fullscreen is denied unconditionally). The dom0 opt-in feature
-// service.gui-fullscreen (guest qubesdb /qubes-service/gui-fullscreen) overrides this
-// guest-local base, and dom0 wins. Does not affect true fullscreen MODE.
-#define REG_CONFIG_SHOW_FS_VALUE            L"ShowFullscreenScreen"
 // How long the agent waits for its FIRST gui-daemon client before deciding the vchan
 // server it opened is dead and exiting for the watchdog to respawn it, and how many times
 // it may do that before giving up and staying quiet. See the FIRST-BOOT SELF-HEAL note in
