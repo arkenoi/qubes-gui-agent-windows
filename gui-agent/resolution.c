@@ -2260,17 +2260,23 @@ static DWORD LayoutWaitSources(IN const QUBES_MONITOR* l, IN DWORD n)
 // Used when a layout cannot be applied and when the desktop leaves seamless.
 static void LayoutCollapse(void)
 {
-    if (g_LayoutCount == 0)
-        return;
+    // The list can be one a PREVIOUS boot left (shut down on two dom0 monitors, started on one): this process's
+    // count is 0 then, so the stored value - not the count - says whether the driver still makes several monitors.
+    // A guest that never had a list deletes nothing and reloads nothing (ADR-display point 5).
+    BOOL wasLayout = g_LayoutCount != 0;
+    BOOL removed = FALSE;
     g_LayoutCount = 0;
     HKEY key;
     if (ERROR_SUCCESS == RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG_QUBES_IDD_KEY, 0, KEY_SET_VALUE, &key))
     {
-        RegDeleteValueW(key, REG_QUBES_IDD_MONITORS_VALUE);
+        removed = RegDeleteValueW(key, REG_QUBES_IDD_MONITORS_VALUE) == ERROR_SUCCESS;
         RegCloseKey(key);
     }
+    if (!wasLayout && !removed)
+        return;
     g_LayoutForceObtain = TRUE;
-    LogInfo("MONLAYOUT collapsing to one monitor - the next apply reloads the driver");
+    LogInfo("MONLAYOUT collapsing to one monitor%s - the next apply reloads the driver",
+        wasLayout ? L"" : L" (a monitor list left by an earlier boot)");
 }
 
 // dom0's layout, applied: ERROR_SUCCESS = its monitors are the desktop (g_Screen* = the host screen, their
@@ -2326,7 +2332,7 @@ static DWORD ResolutionApplyMonitorLayout(IN ULONG hostW, IN ULONG hostH)
     CfgWriteDword(NULL, REG_CONFIG_FULLSCREEN_HEIGHT_VALUE, g_ScreenHeight, NULL);
     WorkAreaApply();
     for (DWORD i = 0; i < n; i++)
-        LogInfo("MONLAYOUT monitor %lu: %ldx%ld at %ld,%ld, %lux%lu mm", i, l[i].W, l[i].H, l[i].X, l[i].Y, l[i].WMm, l[i].HMm);
+        LogInfo("MONLAYOUT monitor %lu: %ldx%ld at %ld,%ld (dom0's %lux%lu mm withheld)", i, l[i].W, l[i].H, l[i].X, l[i].Y, l[i].WMm, l[i].HMm);
     LogInfo("MONLAYOUT %lu monitors in force, desktop %lux%lu", n, hostW, hostH);
     return ERROR_SUCCESS;
 }
