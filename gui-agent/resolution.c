@@ -260,7 +260,7 @@ ULONG EnsureQubesIddSolo(void)
     DISPLAY_DEVICEW dev;
     WCHAR iddName[CCHDEVICENAME] = { 0 };
     BOOL sawIdd = FALSE;        // any 'Qubes Idd' source listed, with or without a monitor
-    BOOL iddAttached = FALSE;   // the picked source is attached to the desktop
+    BOOL pickedAttached = FALSE; // the picked source is attached to the desktop
     WCHAR attached[16][CCHDEVICENAME];
     // Everything needed to put a detached display back exactly as it was, captured BEFORE
     // the detach. Without this a rollback would have to guess a mode and a position.
@@ -290,9 +290,9 @@ ULONG EnsureQubesIddSolo(void)
             sawIdd = TRUE;
             if (!AdapterHasModes(dev.DeviceName, &probeW, &probeH))
                 continue;
-            if (iddName[0] && iddAttached)
+            if (iddName[0] && pickedAttached)
                 continue;
-            iddAttached = (dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ? TRUE : FALSE;
+            pickedAttached = (dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) ? TRUE : FALSE;
             StringCchCopyW(iddName, ARRAYSIZE(iddName), dev.DeviceName);
             iddIsPrimary = ((dev.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
                             (dev.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) ? TRUE : FALSE;
