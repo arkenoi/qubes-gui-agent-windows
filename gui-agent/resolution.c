@@ -331,7 +331,11 @@ ULONG EnsureQubesIddSolo(void)
         // IDD sources exist but none offers modes yet: the monitor has not arrived (a cold boot's
         // first seconds). Not-ready, so the startup wrapper retries, exactly as the readiness gate
         // below answered when the single source was picked regardless of its modes.
-        LogWarning("IDD solo: no Qubes IDD source has display modes yet (monitor not arrived) - leaving the topology untouched, will retry");
+        // INFO, AS THE GATE'S LINE BELOW: a step of a bounded wait, not its outcome. Measured 2026-12-19 (acceptance of
+        // build 4.3.52.1899, supervision-gate on win11r-sup): both lines at boot, the monitor arriving 65-400 ms later
+        // and the pass then finding the IDD the sole display. The loud line is EnsureQubesIddSoloWaiting's WARNING when
+        // the wait EXPIRES ("the IDD never published a mode within ... ms") - normal operation logs no warning.
+        LogInfo("IDD solo: no Qubes IDD source has display modes yet (monitor not arrived) - leaving the topology untouched, will retry");
         return ERROR_NOT_READY;
     }
     if (!iddName[0])
@@ -361,8 +365,8 @@ ULONG EnsureQubesIddSolo(void)
     DWORD iddW = 0, iddH = 0;
     if (!AdapterHasModes(iddName, &iddW, &iddH))
     {
-        LogWarning("IDD solo: '%s' has no display modes yet (monitor not arrived) - leaving the topology untouched, will retry",
-            iddName);
+        LogInfo("IDD solo: '%s' has no display modes yet (monitor not arrived) - leaving the topology untouched, will retry",
+            iddName);   // INFO: a step of the bounded wait (see the no-source line above)
         return ERROR_NOT_READY;
     }
     LogDebug("IDD solo: '%s' offers modes (first %lux%lu) - proceeding", iddName, iddW, iddH);
