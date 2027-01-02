@@ -8372,6 +8372,34 @@ static BOOL RestoreWindowOpenedMaximized(IN const WINDOW_DATA* entry)
 // one the window is on, as GitHub issue 9 asks. The hand-off to dom0's window manager that stood here (17-18 Dec) is
 // removed: «also this fix makes zero sense».
 
+// A popup below SM_CXMIN x SM_CYMIN (a normal window's smallest size) that no owner synthesizes: is it kept from dom0?
+// Every such popup was, until 2027-01-02, for the sake of the key-tip badges - and with them every small menu, drop-down
+// list and tooltip that sticks out of its window: measured on 26300, a 108x114 WinForms menu opened at its window's
+// corner was cut off at the window's edge and took no clicks. What stays hidden now:
+//  - the Alt key-tip badges and any other small WinUI popup (ADR-capture 31: "not shown in dom0");
+//  - strips: Office's MSO_BORDEREFFECT, SysShadow, glow borders, a few pixels thick, drawn around a window dom0 frames;
+//  - a popup wholly inside a window of its own process whose broker capture already shows it (IncludeSecondaryWindows).
+// The rest is announced like any larger popup.
+#define SMALL_POPUP_MIN 16
+static BOOL SmallPopupStaysHidden(IN const WINDOW_DATA* entry)
+{
+    if (IsMenuPopupWindow(entry) || entry->Width < SMALL_POPUP_MIN || entry->Height < SMALL_POPUP_MIN)
+        return TRUE;
+    if (!WgcBrokerActive())
+        return FALSE;
+    for (LIST_ENTRY* e = g_WatchedWindowsList.Flink; e != &g_WatchedWindowsList; e = e->Flink)
+    {
+        const WINDOW_DATA* w = CONTAINING_RECORD(e, WINDOW_DATA, ListEntry);
+        if (w != entry && w->ProcessId == entry->ProcessId && !w->IsOverrideRedirect && !w->DeletePending &&
+            w->IsVisible && !w->IsIconic && w->PwSliceFed && w->PwBrokerSourced &&
+            entry->X >= w->X && entry->Y >= w->Y &&
+            entry->X + (int)entry->Width <= w->X + (int)w->Width &&
+            entry->Y + (int)entry->Height <= w->Y + (int)w->Height)
+            return TRUE;
+    }
+    return FALSE;
+}
+
 ULONG AddWindow(IN WINDOW_DATA* entry)
 {
     ULONG status = ERROR_SUCCESS;
@@ -8389,16 +8417,14 @@ ULONG AddWindow(IN WINDOW_DATA* entry)
         }
     }
 
-    // Sub-floor popups (Win11 Alt-nav keytip badges, ~40x46) are acceptable ONLY as
-    // synthesized content: announced, each becomes an individually bordered dom0
-    // window slice-fed with whatever pixels sit behind it. When synthesis cannot
-    // represent one (outside every owner's granted buffer), drop it silently - not
-    // appearing beats appearing wrong. Materialization funnels back through this
-    // path, so a synthesized badge that drifts out of its owner is dropped here too.
+    // Sub-floor popups synthesis did not take: dropped or announced, see SmallPopupStaysHidden.
+    // Materialization funnels back through this path, so a synthesized badge that drifts out of
+    // its owner is dropped here too.
     if (entry->IsOverrideRedirect &&
-        (entry->Width < g_MinWindowWidth || entry->Height < g_MinWindowHeight))
+        (entry->Width < g_MinWindowWidth || entry->Height < g_MinWindowHeight) &&
+        SmallPopupStaysHidden(entry))
     {
-        LogDebug("0x%x: sub-floor popup %ux%u with no synth owner, dropping silently",
+        LogDebug("0x%x: sub-floor popup %ux%u with no synth owner, kept from dom0",
             entry->Handle, entry->Width, entry->Height);
         entry->DeletePending = TRUE;
         return ERROR_SUCCESS;
@@ -9030,6 +9056,89 @@ void ApplyPendingDaemonMove(IN OUT WINDOW_DATA* entry)
     {
         win_perror("SetWindowPos(daemon move)");
     }
+}
+
+// Size a maximized window to what dom0 can show of it. A window whose caption RestyleCaptionMain stripped maximizes to
+// the WHOLE screen, past the work area (measured on Windows Server 2022 and 2025), and dom0's own title bar and panels
+// take a part of that screen: its lowest rows - a status bar, the last line of a list - were out of reach, cropped by the
+// cap in UpdateWindowData where dom0 answered with a smaller size (KWin) or below the edge of dom0's screen where it
+// did not (xfwm4). So: a stripped window gets the work area's size, as it would with its caption, and every titled
+// window at most the size dom0 answered (DaemonMax*).
+// The window stays maximized: a size-only SetWindowPos does not clear WS_MAXIMIZE, lasts across activation, and restore
+// still returns to the normal rect. Never larger than Windows' own maximized size, and a few requests per size only: a
+// window that refuses or puts its size back is left alone. A borderless window is never touched - a maximized window
+// without a caption is how many games go fullscreen. Call with g_csWatchedWindows held.
+#define MAX_FIT_TRIES 3
+void FitMaximizedToDom0(IN OUT WINDOW_DATA* entry)
+{
+    RECT wr, real;
+
+    if (!IsZoomed(entry->Handle) || IsIconic(entry->Handle))
+        return;
+    if (!entry->CaptionWasStripped && (GetWindowLong(entry->Handle, GWL_STYLE) & WS_CAPTION) != WS_CAPTION)
+        return;
+    if (entry->CropLeft || entry->CropTop || entry->CropRight || entry->CropBottom || IsShellToastWindow(entry))
+        return;
+    if (entry->Handle == g_InputDragWindow)
+        return; // the user is dragging it out of the maximized state
+    if (!GetWindowRect(entry->Handle, &wr) || GetRealWindowRect(entry->Handle, &real) != ERROR_SUCCESS)
+        return;
+
+    const int w = real.right - real.left;
+    const int h = real.bottom - real.top;
+    const int offW = (wr.right - wr.left) - w;
+    const int offH = (wr.bottom - wr.top) - h;
+    if (w <= 0 || h <= 0 || offW < 0 || offW > 64 || offH < 0 || offH > 64)
+        return; // the two rects are not of one moment; the next pass reads them again
+
+    if ((DWORD)w > entry->MaxFitNaturalW)
+        entry->MaxFitNaturalW = w;
+    if ((DWORD)h > entry->MaxFitNaturalH)
+        entry->MaxFitNaturalH = h;
+
+    DWORD wantW = entry->MaxFitNaturalW;
+    DWORD wantH = entry->MaxFitNaturalH;
+    if (entry->DaemonMaxValid)
+    {
+        wantW = min(wantW, entry->DaemonMaxW);
+        wantH = min(wantH, entry->DaemonMaxH);
+    }
+    MONITORINFO mi = { sizeof(mi) };
+    if (entry->CaptionWasStripped && GetMonitorInfo(MonitorFromWindow(entry->Handle, MONITOR_DEFAULTTONEAREST), &mi))
+    {
+        const RECT* m = &mi.rcMonitor;
+        // dom0 itself shows the window over the whole monitor (its own fullscreen key): nothing of it is hidden.
+        const BOOL dom0Full = entry->DaemonMaxValid && entry->DaemonMaxX == m->left && entry->DaemonMaxY == m->top &&
+            entry->DaemonMaxW >= (DWORD)(m->right - m->left) && entry->DaemonMaxH >= (DWORD)(m->bottom - m->top);
+        if (!dom0Full)
+        {
+            wantW = min(wantW, (DWORD)(mi.rcWork.right - mi.rcWork.left));
+            wantH = min(wantH, (DWORD)(mi.rcWork.bottom - mi.rcWork.top));
+        }
+    }
+    // One pixel of slack: Server 2022 reported 769 rows for a window filling a 768-row screen.
+    if (abs(w - (int)wantW) <= 1 && abs(h - (int)wantH) <= 1)
+        return;
+
+    const DWORD now = GetTickCount();
+    if (wantW != entry->MaxFitW || wantH != entry->MaxFitH)
+    {
+        entry->MaxFitW = wantW;
+        entry->MaxFitH = wantH;
+        entry->MaxFitTries = 0;
+    }
+    else if (entry->MaxFitTries >= MAX_FIT_TRIES || (now - entry->MaxFitTick) < DAEMON_MOVE_INFLIGHT_MS)
+    {
+        return;
+    }
+    entry->MaxFitTick = now;
+    entry->MaxFitTries++;
+
+    LogInfo("QGAMAXFIT,hwnd=0x%x,visible=%dx%d,dom0=(%d,%d) %ux%u,want=%ux%u,try=%u", (uint32_t)(ULONG_PTR)entry->Handle,
+        w, h, entry->DaemonMaxX, entry->DaemonMaxY, entry->DaemonMaxW, entry->DaemonMaxH, wantW, wantH, entry->MaxFitTries);
+    if (!SetWindowPos(entry->Handle, NULL, 0, 0, (int)wantW + offW, (int)wantH + offH,
+        SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+        win_perror("SetWindowPos(maximized window to dom0's size)");
 }
 
 void ApplyAllPendingDaemonMoves(void)
@@ -11327,10 +11436,7 @@ BOOL ShouldAcceptWindow(IN const WINDOW_DATA *data)
     // The SM_CXMIN/CYMIN floor models a NORMAL window's decoration minimum; popups have
     // no such minimum. Win11 Alt-nav keytip badges (Xaml_WindowedPopupClass, ~40x46) are
     // real UI that the floor would swallow, so popups get a token floor here.
-    // KNOWN GAP (see BOOTSTRAP-win11.md): a sub-floor popup that fails synthesis is still
-    // announced, and dom0 borders each one - 12 red-bordered badges around an Alt menu.
-    // Intended follow-up: announce sub-floor popups ONLY when they synthesize; drop them
-    // silently otherwise.
+    // Which of the small ones reach dom0 is decided in AddWindow (SmallPopupStaysHidden).
     if (data->IsOverrideRedirect)
     {
         if (data->Width < 4 || data->Height < 4)
@@ -11754,6 +11860,15 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
     // While maximized, cap the reported size at what the dom0 WM last said it can
     // display (recorded by HandleConfigure); the per-window dump then matches the dom0
     // window exactly instead of overflowing it by the height of dom0's decorations.
+    if (!(data.Style & WS_MAXIMIZE))
+    {
+        windowData->MaxFitNaturalW = windowData->MaxFitNaturalH = 0;
+        windowData->MaxFitW = windowData->MaxFitH = 0;
+    }
+    else
+    {
+        FitMaximizedToDom0(windowData);
+    }
     if ((data.Style & WS_MAXIMIZE) && windowData->DaemonMaxValid)
     {
         if (data.Width > windowData->DaemonMaxW)

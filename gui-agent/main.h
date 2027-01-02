@@ -380,8 +380,18 @@ typedef struct _WINDOW_DATA
     // less than the guest work area. While maximized, the reported/granted geometry is
     // capped to this so the dump matches the dom0 window exactly (no cut-off band).
     BOOL DaemonMaxValid;
+    int DaemonMaxX;
+    int DaemonMaxY;
     DWORD DaemonMaxW;
     DWORD DaemonMaxH;
+    // FitMaximizedToDom0: the visible size Windows itself gave the window this time it was maximized, the size last
+    // asked of it, and how often. Cleared when the window stops being maximized.
+    DWORD MaxFitNaturalW;
+    DWORD MaxFitNaturalH;
+    DWORD MaxFitW;
+    DWORD MaxFitH;
+    DWORD MaxFitTick;
+    ULONG MaxFitTries;
 
 
     // A popup-state flip re-creates the window in dom0 (UpdateWindowData): managed -> override-redirect always, and
@@ -751,6 +761,7 @@ void MonitorCacheInvalidate(void);
 // SetWindowPos is still in flight (latest-wins; see DaemonMove* in WINDOW_DATA).
 // Call with g_csWatchedWindows held.
 void ApplyPendingDaemonMove(IN OUT WINDOW_DATA* entry);
+void FitMaximizedToDom0(IN OUT WINDOW_DATA* entry);
 
 // WGC broker (main.c): register/deregister a sliceFed window with the user-session broker.
 // Called from perwindow.c PwAttachWindow/PwDetachWindow. No-ops unless the broker is active
