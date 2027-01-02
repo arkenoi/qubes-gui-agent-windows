@@ -1103,8 +1103,11 @@ static DWORD HandleConfigure(IN HWND window, BOOL replyToMessages)
                 if (configureMsg.width > 0 && configureMsg.height > 0)
                 {
                     data->DaemonMaxValid = TRUE;
+                    data->DaemonMaxX = configureMsg.x;
+                    data->DaemonMaxY = configureMsg.y;
                     data->DaemonMaxW = configureMsg.width;
                     data->DaemonMaxH = configureMsg.height;
+                    FitMaximizedToDom0(data);
                 }
             }
             else if (data->CropLeft != 0 || data->CropTop != 0 ||

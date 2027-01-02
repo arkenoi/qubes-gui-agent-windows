@@ -9032,6 +9032,89 @@ void ApplyPendingDaemonMove(IN OUT WINDOW_DATA* entry)
     }
 }
 
+// Size a maximized window to what dom0 can show of it. A window whose caption RestyleCaptionMain stripped maximizes to
+// the WHOLE screen, past the work area (measured on Windows Server 2022 and 2025), and dom0's own title bar and panels
+// take a part of that screen: its lowest rows - a status bar, the last line of a list - were out of reach, cropped by the
+// cap in UpdateWindowData where dom0 answered with a smaller size (KWin) or below the edge of dom0's screen where it
+// did not (xfwm4). So: a stripped window gets the work area's size, as it would with its caption, and every titled
+// window at most the size dom0 answered (DaemonMax*).
+// The window stays maximized: a size-only SetWindowPos does not clear WS_MAXIMIZE, lasts across activation, and restore
+// still returns to the normal rect. Never larger than Windows' own maximized size, and a few requests per size only: a
+// window that refuses or puts its size back is left alone. A borderless window is never touched - a maximized window
+// without a caption is how many games go fullscreen. Call with g_csWatchedWindows held.
+#define MAX_FIT_TRIES 3
+void FitMaximizedToDom0(IN OUT WINDOW_DATA* entry)
+{
+    RECT wr, real;
+
+    if (!IsZoomed(entry->Handle) || IsIconic(entry->Handle))
+        return;
+    if (!entry->CaptionWasStripped && (GetWindowLong(entry->Handle, GWL_STYLE) & WS_CAPTION) != WS_CAPTION)
+        return;
+    if (entry->CropLeft || entry->CropTop || entry->CropRight || entry->CropBottom || IsShellToastWindow(entry))
+        return;
+    if (entry->Handle == g_InputDragWindow)
+        return; // the user is dragging it out of the maximized state
+    if (!GetWindowRect(entry->Handle, &wr) || GetRealWindowRect(entry->Handle, &real) != ERROR_SUCCESS)
+        return;
+
+    const int w = real.right - real.left;
+    const int h = real.bottom - real.top;
+    const int offW = (wr.right - wr.left) - w;
+    const int offH = (wr.bottom - wr.top) - h;
+    if (w <= 0 || h <= 0 || offW < 0 || offW > 64 || offH < 0 || offH > 64)
+        return; // the two rects are not of one moment; the next pass reads them again
+
+    if ((DWORD)w > entry->MaxFitNaturalW)
+        entry->MaxFitNaturalW = w;
+    if ((DWORD)h > entry->MaxFitNaturalH)
+        entry->MaxFitNaturalH = h;
+
+    DWORD wantW = entry->MaxFitNaturalW;
+    DWORD wantH = entry->MaxFitNaturalH;
+    if (entry->DaemonMaxValid)
+    {
+        wantW = min(wantW, entry->DaemonMaxW);
+        wantH = min(wantH, entry->DaemonMaxH);
+    }
+    MONITORINFO mi = { sizeof(mi) };
+    if (entry->CaptionWasStripped && GetMonitorInfo(MonitorFromWindow(entry->Handle, MONITOR_DEFAULTTONEAREST), &mi))
+    {
+        const RECT* m = &mi.rcMonitor;
+        // dom0 itself shows the window over the whole monitor (its own fullscreen key): nothing of it is hidden.
+        const BOOL dom0Full = entry->DaemonMaxValid && entry->DaemonMaxX == m->left && entry->DaemonMaxY == m->top &&
+            entry->DaemonMaxW >= (DWORD)(m->right - m->left) && entry->DaemonMaxH >= (DWORD)(m->bottom - m->top);
+        if (!dom0Full)
+        {
+            wantW = min(wantW, (DWORD)(mi.rcWork.right - mi.rcWork.left));
+            wantH = min(wantH, (DWORD)(mi.rcWork.bottom - mi.rcWork.top));
+        }
+    }
+    // One pixel of slack: Server 2022 reported 769 rows for a window filling a 768-row screen.
+    if (abs(w - (int)wantW) <= 1 && abs(h - (int)wantH) <= 1)
+        return;
+
+    const DWORD now = GetTickCount();
+    if (wantW != entry->MaxFitW || wantH != entry->MaxFitH)
+    {
+        entry->MaxFitW = wantW;
+        entry->MaxFitH = wantH;
+        entry->MaxFitTries = 0;
+    }
+    else if (entry->MaxFitTries >= MAX_FIT_TRIES || (now - entry->MaxFitTick) < DAEMON_MOVE_INFLIGHT_MS)
+    {
+        return;
+    }
+    entry->MaxFitTick = now;
+    entry->MaxFitTries++;
+
+    LogInfo("QGAMAXFIT,hwnd=0x%x,visible=%dx%d,dom0=(%d,%d) %ux%u,want=%ux%u,try=%u", (uint32_t)(ULONG_PTR)entry->Handle,
+        w, h, entry->DaemonMaxX, entry->DaemonMaxY, entry->DaemonMaxW, entry->DaemonMaxH, wantW, wantH, entry->MaxFitTries);
+    if (!SetWindowPos(entry->Handle, NULL, 0, 0, (int)wantW + offW, (int)wantH + offH,
+        SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+        win_perror("SetWindowPos(maximized window to dom0's size)");
+}
+
 void ApplyAllPendingDaemonMoves(void)
 {
     EnterCriticalSection(&g_csWatchedWindows);
@@ -11754,6 +11837,15 @@ static ULONG UpdateWindowData(IN OUT WINDOW_DATA *windowData)
     // While maximized, cap the reported size at what the dom0 WM last said it can
     // display (recorded by HandleConfigure); the per-window dump then matches the dom0
     // window exactly instead of overflowing it by the height of dom0's decorations.
+    if (!(data.Style & WS_MAXIMIZE))
+    {
+        windowData->MaxFitNaturalW = windowData->MaxFitNaturalH = 0;
+        windowData->MaxFitW = windowData->MaxFitH = 0;
+    }
+    else
+    {
+        FitMaximizedToDom0(windowData);
+    }
     if ((data.Style & WS_MAXIMIZE) && windowData->DaemonMaxValid)
     {
         if (data.Width > windowData->DaemonMaxW)
